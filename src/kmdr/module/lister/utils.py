@@ -109,16 +109,65 @@ def __extract_book_info(url: str, book_page: BeautifulSoup, book_info: Optional[
     )
 
 
-async def __extract_volumes(session: Session, book_page: BeautifulSoup, cookies: dict[str, str]) -> list[VolInfo]:
-    pattern = re.compile(r'Kmoe\.book\(\s*"([^"]+)"\s*\)')
-    match = None
+# 详情页脚本中的字符串字面量（单引号或双引号）
+_STRING_LITERAL_PATTERN = re.compile(r"""["']([^"']+)["']""")
+# 卷标识为较长的十六进制字符串；优先匹配，便于日后调用参数顺序再次变化时仍能定位
+_BOOK_HASH_PATTERN = re.compile(r"^[0-9a-fA-F]{16,}$")
+
+
+def __find_closing_paren(text: str, start: int) -> int:
+    """从 start 处的左括号开始，返回与之匹配的右括号下标；找不到时返回 -1。"""
+    depth = 0
+    quote = ""
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
+def __extract_book_hash(book_page: BeautifulSoup) -> Optional[str]:
+    """从详情页脚本的 Kmoe.book 调用参数中提取卷标识。
+
+    兼容不同版本的写法，例如 ``Kmoe.book("hash")`` 与 ``Kmoe.book( dispBook, "hash" );``。
+    """
     for script in book_page.find_all("script"):
-        match = pattern.search(script.text)
-        if match:
-            break
-    if not match:
+        text = script.text
+        index = text.find("Kmoe.book")
+        while index != -1:
+            args_start = text.find("(", index)
+            if args_start != -1:
+                args_end = __find_closing_paren(text, args_start)
+                if args_end != -1:
+                    literals = [value.strip() for value in _STRING_LITERAL_PATTERN.findall(text[args_start + 1 : args_end]) if value.strip()]
+                    if literals:
+                        # 优先取十六进制形式的卷标识，否则退回最后一个字符串参数
+                        for literal in reversed(literals):
+                            if _BOOK_HASH_PATTERN.match(literal):
+                                return literal
+                        return literals[-1]
+            index = text.find("Kmoe.book", index + 1)
+    return None
+
+
+async def __extract_volumes(session: Session, book_page: BeautifulSoup, cookies: dict[str, str]) -> list[VolInfo]:
+    book_hash = __extract_book_hash(book_page)
+    if not book_hash:
         raise HtmlResolveError("书籍详情页脚本中未找到 Kmoe.book 卷标识", code="BOOK_HASH_MISSING")
-    book_hash = match.group(1)
 
     async with session.get(url=f"/data_book.php?h={book_hash}", cookies=cookies) as response:
         response.raise_for_status()
