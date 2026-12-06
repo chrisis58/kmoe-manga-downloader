@@ -6,7 +6,8 @@ on:
 
 jobs:
   build-and-release:
-    runs-on: ubuntu-latest
+    # ubuntu-latest 已切换至 26.04，actions/setup-python 无法提供 Python 3.9；与单元测试保持一致固定到 22.04
+    runs-on: ubuntu-22.04
     environment: pypi
     permissions:
       id-token: write
