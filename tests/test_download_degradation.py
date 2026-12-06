@@ -7,12 +7,14 @@ from dataclasses import asdict
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 import pytest
 from rich.console import Console
 from rich.progress import Progress
 
+from kmdr import __version__
 from kmdr.core.error import HtmlResolveError, LoginError, QuotaExceededError, RangeNotSupportedError
 from kmdr.core.pool import CredentialPool, PooledCredential
 from kmdr.core.structure import BookInfo, Credential, CredentialStatus, QuotaInfo, VolInfo, VolumeType
@@ -196,6 +198,39 @@ def test_missing_book_id_is_core_failure(value):
     session, _ = http_session(BOOK_PAGE.replace(' value="1"', value))
     with pytest.raises(HtmlResolveError):
         asyncio.run(lister_utils.extract_book_info_and_volumes(session, "/c/1.htm"))
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'Kmoe.book("hash")',
+        'Kmoe.book( dispBook, "hash" );',
+        "Kmoe.book(dispBook, 'hash')",
+        'Kmoe.book(dispBook, getHash("hash"))',
+    ],
+)
+def test_book_hash_call_formats(call):
+    """兼容 Kmoe.book 调用参数形式的变化。"""
+    session, _ = http_session(BOOK_PAGE.replace('Kmoe.book("hash")', call), {"voldata": [VOLUME_ROW]})
+    asyncio.run(lister_utils.extract_book_info_and_volumes(session, "/c/1.htm"))
+    requested = [call.args[0] if call.args else call.kwargs.get("url") for call in session.get.call_args_list]
+    assert "/data_book.php?h=hash" in requested
+
+
+def test_parse_error_suggests_prefilled_issue_link():
+    """错误提示中的 Issue 链接应预填版本号与错误标识，用户点击后可直接提交。"""
+    error = HtmlResolveError("测试解析失败", code="TEST_PARSE_FAILURE")
+    text = str(error)
+    assert "感谢" in text
+    link = text.splitlines()[-1]
+    parsed = urlparse(link)
+    query = parse_qs(parsed.query)
+
+    assert parsed.path.endswith("/issues/new")
+    assert query["template"] == ["page_structure_change.yml"]
+    assert "title" not in query
+    assert query["app-version"] == [__version__]
+    assert query["error-output"] == ["TEST_PARSE_FAILURE"]
 
 
 @pytest.mark.parametrize("data", [[], {}, {"voldata": "wrong"}, {"voldata": [["id"]]}, {"voldata": [VOLUME_ROW[:4] + ["bad"] + VOLUME_ROW[5:]]}])
