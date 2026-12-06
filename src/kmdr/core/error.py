@@ -1,4 +1,5 @@
 from typing import Optional
+from urllib.parse import urlencode
 
 
 class KmdrError(RuntimeError):
@@ -92,14 +93,34 @@ class RangeNotSupportedError(KmdrError):
 class HtmlResolveError(KmdrError):
     """使用稳定标识区分解析失败的位置，标识也会保留在降级警告中。"""
 
+    _ISSUE_URL = "https://github.com/chrisis58/kmoe-manga-downloader/issues/new"
+
     def __init__(self, message: str, *, code: str):
         self.code = code
         super().__init__(f"({code}) {message}", None)
 
+    def _issue_url(self) -> str:
+        """生成预填了版本号与错误标识的 Issue 链接，用户点击后即可直接提交。
+
+        只携带必填项，避免链接过长：模板标题使用 ``page_structure_change.yml``
+        中定义的默认值，不再额外传入 ``title``。
+        """
+        from kmdr import __version__
+
+        query = urlencode(
+            {
+                "template": "page_structure_change.yml",
+                "app-version": __version__,
+                "error-output": self.code,
+            }
+        )
+        return f"{self._ISSUE_URL}?{query}"
+
     def __str__(self):
         return (
-            f"页面内容解析失败：{self.message}。\n请复制以上错误信息，联系开发者：\n"
-            "https://github.com/chrisis58/kmoe-manga-downloader/issues/new?template=page_structure_change.yml"
+            f"页面内容解析失败：{self.message}。\n"
+            "如果方便，请通过下面的链接提交 Issue（信息已预填），你的反馈能帮助 kmdr 尽快适配站点变化，感谢支持！\n"
+            f"{self._issue_url()}"
         )
 
 
