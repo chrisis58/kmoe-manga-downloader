@@ -50,8 +50,9 @@ progress SHALL 按 task_id 查找对应日志，通过 JSON 行重建每卷最�
 
 #### Scenario: 失败终态
 
-- **WHEN** 最后一个 result 的 code 非零
-- **THEN** 报告任务失败，错误说明包含子进程错误码和消息
+- **WHEN** 最后一个 result 的 code 非零，例如子进程返回登录错误 21
+- **THEN** progress 报告任务失败，错误说明包含子进程错误码和消息
+- **AND** 以 toolcall 查询时，查询自身的业务码为 10，原始的 21 保留在 msg 中
 
 ### Requirement: 等待查询
 

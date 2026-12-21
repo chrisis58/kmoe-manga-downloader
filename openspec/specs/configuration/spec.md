@@ -24,8 +24,9 @@
 
 #### Scenario: 查询与设置镜像
 
-- **WHEN** 运行 config --base-url 后再次以 toolcall 执行 config --list-option
-- **THEN** 返回有效的 base_url 和 option
+- **WHEN** 执行 `kmdr config --base-url https://example.com`，随后执行 `kmdr --mode toolcall config --list-option`
+- **THEN** 返回保存的 base_url 字符串 `https://example.com` 和当前 option
+- **AND** 设置时不探测站点，保存成功不代表该地址可用
 
 ### Requirement: 选项校验
 

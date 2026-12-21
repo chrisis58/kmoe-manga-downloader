@@ -16,12 +16,13 @@
 
 - **WHEN** 使用 method 1
 - **THEN** 携带 Cookie 请求链接接口，业务码 200 时使用返回的 URL，并携带 X-Km-From 下载头
-- **AND** 识别到站点额度限制消息时抛出额度错误 22
+- **AND** 非 200 业务响应的消息含有“達到下載額度限制”时抛出额度错误 22，由上层处理
 
 #### Scenario: Direct 模式
 
 - **WHEN** 使用 method 2
-- **THEN** 按书籍和卷信息构造站点下载路径，直接携带 Cookie 访问
+- **THEN** 按书籍和卷信息构造站点下载路径，直接单流请求、范围探测及正常分片请求均携带当前账号 Cookie
+- **AND** 探测不支持分片时进入[文件传输的单流回退流程](../file-transfer/spec.md)
 
 #### Scenario: 格式及 VIP 选项
 
@@ -78,7 +79,7 @@
 
 ### Requirement: 卷级汇总
 
-系统 SHALL 并发处理已选卷，收集单卷异常及进度上报的完成、失败和跳过次数。
+系统 SHALL 并发处理已选卷并收集单卷异常。toolcall 的汇总以选中卷数为 total，按收到的终态回调统计 completed、failed 和 skipped。
 
 #### Scenario: 空选择
 
@@ -88,5 +89,10 @@
 #### Scenario: 部分失败
 
 - **WHEN** 一卷抛出普通异常且同批仍有其他卷运行
-- **THEN** 等待其余卷的结果，输出异常信息并生成汇总，不因该异常主动取消其他卷
-- **AND** toolcall 的计数来源是状态回调，汇总自身的成功码不保证全部卷成功
+- **THEN** 等待其余卷的结果，不因该异常主动取消其他卷
+- **AND** 常规终端输出异常信息，toolcall 抑制常规展示并返回汇总，汇总成功码不保证全部卷成功
+
+#### Scenario: 收到完成、失败与跳过通知
+
+- **WHEN** 选中三卷，各卷分别上报一次 completed、failed 和 skipped
+- **THEN** toolcall 汇总的 total 为 3，三个状态的计数各为 1

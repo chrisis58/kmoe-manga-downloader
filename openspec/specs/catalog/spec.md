@@ -38,8 +38,18 @@ search SHALL 使用本次认证凭证，按关键字和页码请求书籍列表�
 
 #### Scenario: 无可识别记录
 
-- **WHEN** 页面缺少预期的列表行，或所有行均无法提取有效书籍
-- **THEN** 报告解析错误 53，区分 FOLLOW_ROWS_MISSING 和 FOLLOW_BOOKS_UNRESOLVABLE
+- **WHEN** 页面没有任何符合预期结构的列表行
+- **THEN** 报告解析错误 53，诊断标识为 FOLLOW_ROWS_MISSING
+
+#### Scenario: 仅有列表表头
+
+- **WHEN** 匹配到的行只有“書名”表头，没有损坏的数据行
+- **THEN** 返回空书单，由交互选书流程处理空结果
+
+#### Scenario: 数据行全部损坏
+
+- **WHEN** 至少一条数据行因缺列或缺少有效链接被跳过，且没有提取到任何有效书籍
+- **THEN** 报告解析错误 53，诊断标识为 FOLLOW_BOOKS_UNRESOLVABLE
 
 ### Requirement: 交互选书
 

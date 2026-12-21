@@ -10,7 +10,7 @@
 
 ### Requirement: 结果与进度分流
 
-toolcall 模式 SHALL 抑制常规终端展示。进度事件按行立即输出，业务结果使用最后一次暂存的内容，在退出时输出。
+toolcall 模式 SHALL 抑制常规终端展示。进度事件按行立即输出，存在暂存业务结果时在退出时输出最后一份结果。
 
 #### Scenario: 先认证后搜索
 
@@ -37,6 +37,12 @@ toolcall 模式 SHALL 抑制常规终端展示。进度事件按行立即输出�
 - **WHEN** 入口捕获业务异常并将其作为最终结果
 - **THEN** 使用异常的数值 code，msg 为错误说明，data 为 null
 - **AND** 例如解析错误为 53，字段诊断标识不替代该数值
+
+#### Scenario: 业务结果码与进程退出码
+
+- **WHEN** `kmdr --mode toolcall progress missing` 已进入查询流程，且不存在对应的任务日志
+- **THEN** 最终 result 的 code 为 45，data 为 null
+- **AND** 入口捕获该错误后正常退出，进程退出码为 0。调用方需要读取业务结果码
 
 #### Scenario: 普通异常
 

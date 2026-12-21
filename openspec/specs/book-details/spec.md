@@ -4,7 +4,7 @@
 
 描述按链接读取详情、识别页面和校验卷记录的边界。
 
-基线依据：[`BookUrlLister.py`](../../../src/kmdr/module/lister/BookUrlLister.py)、[`utils.py`](../../../src/kmdr/module/lister/utils.py)、[`structure.py`](../../../src/kmdr/core/structure.py)、[`test_download_degradation.py`](../../../tests/test_download_degradation.py)。
+基线依据：[`BookUrlLister.py`](../../../src/kmdr/module/lister/BookUrlLister.py)、[`utils.py`](../../../src/kmdr/module/lister/utils.py)、[`structure.py`](../../../src/kmdr/core/structure.py)、[`error.py`](../../../src/kmdr/core/error.py)、[`test_download_degradation.py`](../../../tests/test_download_degradation.py)。
 
 ## Requirements
 
@@ -39,8 +39,19 @@
 
 #### Scenario: 站点脚本变化
 
-- **WHEN** 详情包含可识别的 Kmoe.book 调用，其参数中有引号或括号
-- **THEN** 从字符串参数取得卷标识，无法取得时报告 BOOK_HASH_MISSING
+- **WHEN** 第一个能提取非空字符串的 `Kmoe.book` 调用包含多个字符串参数
+- **THEN** 优先选择最后一个由至少 16 个十六进制字符组成的字符串，没有匹配项时取最后一个非空字符串
+
+#### Scenario: 卷标识缺失
+
+- **WHEN** 详情中无法从任何可识别的 `Kmoe.book` 调用中取得卷标识
+- **THEN** 报告解析错误 53，诊断标识为 BOOK_HASH_MISSING
+
+#### Scenario: 解析错误反馈
+
+- **WHEN** 向调用方展示书籍或卷列表的页面解析异常全文
+- **THEN** 错误说明包含具体诊断标识和预填的 GitHub Issue 链接
+- **AND** 链接使用 page_structure_change.yml 模板，预填应用版本和诊断标识
 
 ### Requirement: 卷列表校验
 

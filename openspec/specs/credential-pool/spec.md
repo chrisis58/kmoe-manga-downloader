@@ -24,8 +24,9 @@ pool SHALL 按用户名管理凭证池，新增账号、更新元数据、选择
 
 #### Scenario: 更新与切换
 
-- **WHEN** 更新已有账号的 note 或 order 后执行 pool use
-- **THEN** 只更新明确提供的元数据，切换时将该账号的用户名和 Cookie 写入当前配置
+- **WHEN** 用 pool update 修改已有账号的 note 或 order 后执行 pool use
+- **THEN** pool update 只更新明确提供的元数据，pool use 将该账号的用户名和 Cookie 写入当前配置
+- **AND** 这两个操作均不发起在线认证。在线认证的自动保存另见[认证与账号状态](../authentication/spec.md)
 
 #### Scenario: 移除账号
 
@@ -41,6 +42,11 @@ pool SHALL 按用户名管理凭证池，新增账号、更新元数据、选择
 
 pool list SHALL 按需刷新凭证，并汇总 ACTIVE 账号的可用额度。
 
+#### Scenario: 空凭证池
+
+- **WHEN** 执行 pool list 时池中没有账号
+- **THEN** 提示先添加凭证，跳过刷新。toolcall 返回的 data 为提示字符串
+
 #### Scenario: 自动刷新
 
 - **WHEN** 未显式要求全部刷新
@@ -50,6 +56,7 @@ pool list SHALL 按需刷新凭证，并汇总 ACTIVE 账号的可用额度。
 
 - **WHEN** 传入 --refresh
 - **THEN** 对池中所有账号发起刷新，默认并发数为 3
+- **AND** 刷新成功时更新站点资料和额度，保留该记录的 order 和 note
 - **AND** 登录失效时标记 INVALID，其他刷新异常保留原凭证
 
 #### Scenario: 汇总余额
@@ -92,9 +99,9 @@ pool list SHALL 按需刷新凭证，并汇总 ACTIVE 账号的可用额度。
 
 #### Scenario: 确认扣费
 
-- **WHEN** 成功回调确认一笔有效预留
+- **WHEN** 下载器通过扣费通知确认一笔有效预留
 - **THEN** 释放对应预留并增加未同步用量，默认优先计入存在的 VIP 额度，否则计入普通额度
-- **AND** 同一预留句柄再次结算不重复记账
+- **AND** 同一预留句柄再次结算不重复记账，事务退出时也不会自动撤销已经提交的用量
 
 #### Scenario: 未确认扣费
 
