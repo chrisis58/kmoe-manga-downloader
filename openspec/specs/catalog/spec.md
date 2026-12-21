@@ -2,7 +2,7 @@
 
 ## Purpose
 
-描述搜索分页、精简输出和无链接选书时的关注列表处理。
+描述关键词搜索的书籍信息、分页与精简输出，以及下载未指定链接时如何解析关注列表并处理选书结果。
 
 基线依据：[`SearchCataloger.py`](../../../src/kmdr/module/cataloger/SearchCataloger.py)、[`FollowedCataloger.py`](../../../src/kmdr/module/cataloger/FollowedCataloger.py)、[`utils.py`](../../../src/kmdr/module/cataloger/utils.py)、[`CatalogGuidedLister.py`](../../../src/kmdr/module/lister/CatalogGuidedLister.py)、[`test_download_degradation.py`](../../../tests/test_download_degradation.py)。
 
@@ -16,6 +16,17 @@ search SHALL 使用本次认证凭证，按关键字和页码请求书籍列表�
 
 - **WHEN** 未指定 -p 且网页缺少总页数信息
 - **THEN** 请求第 1 页，总页数按 1 处理
+
+#### Scenario: 完整搜索结果
+
+- **WHEN** 搜索命中的书籍链接路径为 `/c/A123.htm`，标题含高亮标签，页面标示日语和完结
+- **THEN** 书籍 ID 为 `A123`，标题去除 HTML 标记，保留原链接、作者和最后更新时间，状态文本合并连载状态与更新信息
+- **AND** 只保留页面显示的标签，本例为 `日語`、`完結`。还可识别 `英文`、`停更`
+
+#### Scenario: 搜索没有匹配结果
+
+- **WHEN** 独立执行 search，本页未提取到书籍
+- **THEN** 正常返回空列表，toolcall 的 `count` 为 0、`books` 为 `[]`，不触发交互选书的错误 42
 
 #### Scenario: 结构化分页
 

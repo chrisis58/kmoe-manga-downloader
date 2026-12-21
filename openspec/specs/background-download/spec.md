@@ -35,7 +35,7 @@ progress SHALL 按 task_id 查找对应日志，通过 JSON 行重建每卷最�
 
 #### Scenario: 日志混合输出
 
-- **WHEN** 同一卷多次出现 progress，且文件中有非 JSON 行或尚未写完的 JSON
+- **WHEN** 日志能按 UTF-8 解码，同一卷多次出现 progress，且文件中有非 JSON 行或尚未写完的 JSON
 - **THEN** 忽略无法解析的行，按 volume 名称保留最后一条进度，去掉 type 和 volume 字段
 
 #### Scenario: 进程无最终结果

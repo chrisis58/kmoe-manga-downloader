@@ -62,15 +62,21 @@
 
 系统 SHALL 从多个脚本与资料字段读取账号状态，并区分未知额度与已知的零余额。
 
+#### Scenario: 仅缺少重置日
+
+- **WHEN** 普通额度和页面展示的 VIP 额度均能读出总量与已用量，但某项缺少重置日
+- **THEN** 该项默认每月 1 日重置，额度仍标记为已知
+
 #### Scenario: 无法提取额度
 
-- **WHEN** 资料可访问但额度字段无法解析
-- **THEN** 将 quota_known 设为 false，保留可识别的 VIP 信息，账号可继续尝试下载
+- **WHEN** 资料可访问，但普通额度或页面展示的 VIP 额度缺少总量或已用量，或对应数值无法解析
+- **THEN** 将 `quota_known` 设为 false，保留可识别的 VIP 信息，账号标为 ACTIVE，允许继续尝试下载
 
 #### Scenario: 已知额度
 
 - **WHEN** 成功解析普通和可用的 VIP 额度
-- **THEN** 两者剩余额度之和大于 0.1 MB 时标为 ACTIVE，否则标为 QUOTA_EXCEEDED
+- **THEN** 将各项的「总量减已用量」直接相加，合计大于 0.1 MB 时标为 ACTIVE，否则标为 QUOTA_EXCEEDED
+- **AND** 下载估算使用[凭证池的可用余额规则](../credential-pool/spec.md)
 
 ### Requirement: 快速认证
 
@@ -79,7 +85,7 @@
 #### Scenario: 命中缓存
 
 - **WHEN** 搜索或下载启用快速认证且当前账号有可用记录
-- **THEN** 复用池中凭证，跳过账号资料联网预检，仍允许建立站点会话
+- **THEN** 复用池中凭证，跳过认证阶段的联网预检。站点连接和[下载时的凭证池刷新](../download-failover/spec.md)不受影响
 
 #### Scenario: 未命中缓存
 

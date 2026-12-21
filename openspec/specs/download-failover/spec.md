@@ -4,7 +4,7 @@
 
 记录 --use-pool 的执行顺序、可用额度、凭证切换和结算触发点。
 
-基线观察：Refer 在链接接口通过 HTTP 状态检查后、解析业务结果前发出扣费通知。本地提交会更新额度记录的 `update_at`，所以即使随后收到业务拒绝，也可能已记账并命中刷新冷却。不能从这一路径推断站点实际扣费。
+基线观察：Refer 取链通过 HTTP 状态检查后，即使站点随后返回业务拒绝，本地也可能已经记账并跳过近期刷新。站点实际扣费情况未知。
 
 基线依据：[`FailoverDownloader.py`](../../../src/kmdr/module/downloader/FailoverDownloader.py)、[`ReferViaDownloader.py`](../../../src/kmdr/module/downloader/ReferViaDownloader.py)、[`download_utils.py`](../../../src/kmdr/module/downloader/download_utils.py)、[`pool.py`](../../../src/kmdr/core/pool.py)、[`test_download_degradation.py`](../../../tests/test_download_degradation.py)、[`test_cred_schedule.py`](../../../tests/test_cred_schedule.py)。
 
@@ -13,6 +13,11 @@
 ### Requirement: 池级准备
 
 启用 --use-pool 时，系统 SHALL 在进入通用下载或预览之前尝试刷新候选凭证，保留 method 指定的下载方式。
+
+#### Scenario: 快速认证后预览
+
+- **WHEN** 下载同时启用 `--fast-auth --use-pool --explain`，已选卷，当前账号符合[自动刷新条件](../credential-pool/spec.md)且不在冷却期
+- **THEN** 预览前仍联网查询该账号，查询成功后用新资料估算额度，结束时尝试保存凭证池
 
 #### Scenario: 预估可用额度
 
@@ -26,12 +31,17 @@
 
 #### Scenario: 同步失败
 
-- **WHEN** 刷新候选账号资料时发生网络或解析异常
+- **WHEN** 网络或页面解析异常导致刷新未能返回账号资料，且未确认登录失效
 - **THEN** 保留该账号原有状态，继续处理其他候选
+
+#### Scenario: 刷新返回额度未知的账号
+
+- **WHEN** 资料查询成功返回账号，但因必要额度字段无法解析而标记为额度未知
+- **THEN** 用返回的账号状态和额度信息更新池中记录，不再沿用先前的已知余额
 
 #### Scenario: 刷新确认登录失效
 
-- **WHEN** 账号状态查询抛出 `LoginError`
+- **WHEN** 刷新时确认账号登录失效
 - **THEN** 将该凭证标记为 INVALID，不再用它尝试本卷
 
 #### Scenario: 保存失败
@@ -56,8 +66,8 @@
 
 #### Scenario: 账号刷新冷却
 
-- **WHEN** 准备刷新凭证，所用额度记录的 `update_at` 距今不足 10 秒
-- **THEN** 复用现有状态，跳过本次联网查询。等待同账号的其他刷新完成后也会重新检查冷却条件
+- **WHEN** 该账号所用额度记录刚更新，仍在刷新冷却期内
+- **THEN** 复用现有状态，跳过本次联网查询，同账号的并发刷新也适用
 
 #### Scenario: 未知额度
 
@@ -90,30 +100,30 @@
 
 ### Requirement: 切换条件
 
-凭证池 SHALL 在单卷下载向上抛出 `LoginError` 或 `QuotaExceededError` 时继续选择候选，保留本卷选择的下载方式。
+凭证池 SHALL 在单卷下载报告登录失效或额度不足时继续选择候选，保留本卷选择的下载方式。
 
 #### Scenario: 凭证失效
 
-- **WHEN** 当前委托抛出 `LoginError`
+- **WHEN** 下载报告当前账号登录失效
 - **THEN** 将该凭证标为 INVALID，继续遍历其他候选
 
 #### Scenario: 站点拒绝额度
 
-- **WHEN** 当前委托抛出 `QuotaExceededError`
+- **WHEN** 下载报告当前账号额度不足
 - **THEN** 先标记 QUOTA_EXCEEDED，再进入受冷却限制的资料刷新流程
 - **AND** 无论实际刷新、跳过联网或刷新失败，本卷都继续寻找下一候选
 
 #### Scenario: 未识别为登录失效的接口拒绝
 
-- **WHEN** Refer 取链只向上层传播普通请求异常 `ClientResponseError`，例如 HTTP 成功、业务码为 401、未命中额度限制且没有剩余重试次数
-- **THEN** 按普通请求异常交还上层，不单凭这一异常将账号标为 INVALID 或切换账号
+- **WHEN** Refer 取链通过 HTTP 状态检查，但站点返回业务码 401，未识别为登录失效或额度限制，且没有剩余重试次数
+- **THEN** 报告请求失败，不单凭该业务码将账号标为 INVALID 或切换账号
 
 #### Scenario: 其他异常
 
-- **WHEN** 委托抛出其他未处理的异常
+- **WHEN** 单卷下载因其他未处理的异常失败
 - **THEN** 将异常交还上层，不继续按账号轮换
 
 #### Scenario: 候选耗尽
 
-- **WHEN** 遍历结束，所有候选均被跳过或触发换号，没有委托成功返回
+- **WHEN** 所有候选均被跳过或触发换号
 - **THEN** 该卷抛出无可用凭证错误 23，由多卷流程收集

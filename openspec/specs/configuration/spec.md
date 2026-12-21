@@ -28,9 +28,14 @@
 - **THEN** 返回保存的 base_url 字符串 `https://example.com` 和当前 option
 - **AND** 设置时不探测站点，保存成功不代表该地址可用
 
+#### Scenario: 同一命令指定多个配置操作
+
+- **WHEN** 同一次 config 调用同时指定设置镜像和写入选项两种操作
+- **THEN** 只执行其中一项。需要两项都生效时，分别执行两条命令
+
 ### Requirement: 选项校验
 
-config --set SHALL 按输入顺序处理 key=value，按首个等号切分，去除键值两端空白并按键校验。
+执行 `config --set` 选项写入时，系统 SHALL 按输入顺序处理 key=value，按首个等号切分，去除键值两端空白并按键校验。
 
 #### Scenario: 保存有效选项
 

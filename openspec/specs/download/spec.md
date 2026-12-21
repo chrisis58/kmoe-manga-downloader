@@ -22,7 +22,7 @@
 
 - **WHEN** 使用 method 2
 - **THEN** 按书籍和卷信息构造站点下载路径，直接单流请求、范围探测及正常分片请求均携带当前账号 Cookie
-- **AND** 探测不支持分片时进入[文件传输的单流回退流程](../file-transfer/spec.md)
+- **AND** 探测后是否改用单流，按[文件传输的回退条件](../file-transfer/spec.md)判断
 
 #### Scenario: 格式及 VIP 选项
 
