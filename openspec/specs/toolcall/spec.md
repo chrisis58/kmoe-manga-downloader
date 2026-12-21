@@ -2,73 +2,63 @@
 
 ## Purpose
 
-描述 --mode toolcall 的标准输出、异常和参数解析的特殊协议。
-
-基线依据：[`main.py`](../../../src/kmdr/main.py)、[`console.py`](../../../src/kmdr/core/console.py)、[`encoder.py`](../../../src/kmdr/core/encoder.py)、[`patch.py`](../../../src/kmdr/core/patch.py)、[`error.py`](../../../src/kmdr/core/error.py)、[`misc.py`](../../../src/kmdr/module/downloader/misc.py)、[`test_download_degradation.py`](../../../tests/test_download_degradation.py)。
+`--mode toolcall` 供外部调用方读取结构化进度和结果。调用方需要区分命令的业务结果、参数解析响应以及进程退出码。
 
 ## Requirements
 
 ### Requirement: 结果与进度分流
 
-toolcall 模式 SHALL 抑制常规终端展示。进度事件按行立即输出，存在暂存业务结果时在退出时输出最后一份结果。
+`toolcall` SHALL 抑制常规终端展示，通过标准输出逐行发送 JSON（NDJSON）。进度即时输出，有业务结果时仅输出最终结果。
 
-#### Scenario: 先认证后搜索
+#### Scenario: 搜索完成
 
-- **WHEN** 认证阶段和搜索阶段先后暂存结果
-- **THEN** 正常退出时仅输出搜索的最终 result，不单独输出认证结果
+- **WHEN** 搜索成功
+- **THEN** 输出搜索结果，不单独输出认证结果
 
 #### Scenario: 多卷下载
 
-- **WHEN** 传输报告 downloading、completed、failed 或 skipped
-- **THEN** 逐行输出 type 为 progress 的 JSON，保留 volume、size_mb、status 及可用的 percentage
-- **AND** 批次结果以 type 为 result 的 JSON 输出，含书名和汇总计数
+- **WHEN** 下载报告 `downloading`、`completed`、`failed` 或 `skipped`
+- **THEN** 输出 `type=progress`，包含 `volume`、`size_mb`、`status` 和可用的 `percentage`
+- **AND** 下载结束后输出[批次汇总](../download/spec.md#requirement-卷级汇总)
 
 ### Requirement: 结果字段
 
-存在待输出的业务结果时，最终 JSON SHALL 包含 type、code、msg 和 data。
+业务结果 SHALL 包含 `type=result`、数值 `code`、消息 `msg` 和数据 `data`。各命令的业务规格定义成功时的 `data` 内容和具体业务错误码。
 
 #### Scenario: 正常结果
 
-- **WHEN** 业务层传入非异常结果
-- **THEN** code 为 0，msg 为 success，data 保存结果
+- **WHEN** 命令成功并返回业务数据
+- **THEN** `code=0`，`msg=success`，`data` 为结果内容
 
-#### Scenario: 业务异常
+#### Scenario: 命令执行失败
 
-- **WHEN** 入口捕获业务异常并将其作为最终结果
-- **THEN** 使用异常的数值 code，msg 为错误说明，data 为 null
-- **AND** 例如解析错误为 53，字段诊断标识不替代该数值
+- **WHEN** 命令报告业务错误或未分类异常
+- **THEN** 返回相应的业务码，未分类异常使用 50，`msg` 说明原因，`data` 为 `null`
 
-#### Scenario: 业务结果码与进程退出码
+#### Scenario: 区分业务码与退出码
 
-- **WHEN** `kmdr --mode toolcall progress missing` 已进入查询流程，且不存在对应的任务日志
-- **THEN** 最终 result 的 code 为 45，data 为 null
-- **AND** 入口捕获该错误后正常退出，进程退出码为 0。调用方需要读取业务结果码
-
-#### Scenario: 普通异常
-
-- **WHEN** 最终异常没有 code 属性
-- **THEN** 使用默认错误码 50，data 为 null
+- **WHEN** 查询[不存在的后台任务](../background-download/spec.md#requirement-读取任务)
+- **THEN** 最终结果保留任务查询的非零业务码，进程退出码仍为 0
 
 ### Requirement: 敏感字段
 
-工具输出编码器 SHALL 将数据类中标记 sensitive 的字段替换为固定占位符。
+工具结果 SHALL 隐藏凭证中的敏感字段。
 
-#### Scenario: 凭证输出
+#### Scenario: 返回账号凭证
 
-- **WHEN** 序列化账号或凭证列表中的 Credential
-- **THEN** cookies 输出为 `***SENSITIVE***`，保留用户名和额度等未标记字段
+- **WHEN** 返回单个凭证或凭证列表
+- **THEN** 将 `cookies` 替换为 `***SENSITIVE***`，保留用户名和额度等非敏感信息
 
 ### Requirement: 参数帮助与解析失败
 
-命令行参数列表包含独立的 toolcall 标记时，解析器 SHALL 使用专门的 JSON 帮助和错误响应。
+使用 `--mode toolcall` 时，参数帮助与解析错误 SHALL 通过专用 JSON 响应返回。
 
 #### Scenario: 请求帮助
 
-- **WHEN** 运行 kmdr --mode toolcall download --help
-- **THEN** 标准输出包含 code 0、msg 为 usage_info 和参数描述，进程退出码为 0
+- **WHEN** 执行 `kmdr --mode toolcall download --help`
+- **THEN** 标准输出返回 `code=0`、`msg=usage_info` 和参数描述，进程退出码为 0
 
 #### Scenario: 参数校验失败
 
-- **WHEN** 运行 kmdr --mode toolcall download --method 3
-- **THEN** 标准错误输出包含 code 13、具体错误信息和空 data，进程退出码为 1
-- **AND** 该解析阶段响应不带业务 result 的 type 字段
+- **WHEN** 执行 `kmdr --mode toolcall download --method 3`
+- **THEN** 标准错误输出返回 `code=13`、错误说明和空 `data`，不带业务结果的 `type` 字段，进程退出码为 1

@@ -2,115 +2,95 @@
 
 ## Purpose
 
-描述最终文件、单流临时文件、分片探测与续传、合并及回调边界。
-
-基线依据：[`download_utils.py`](../../../src/kmdr/module/downloader/download_utils.py)、[`misc.py`](../../../src/kmdr/module/downloader/misc.py)、[`DirectDownloader.py`](../../../src/kmdr/module/downloader/DirectDownloader.py)、[`ReferViaDownloader.py`](../../../src/kmdr/module/downloader/ReferViaDownloader.py)、[`test_download_degradation.py`](../../../tests/test_download_degradation.py)。
+用户可以跳过已有文件、恢复中断的下载并在完成后执行回调。这里约定单流与分片的续传条件、失败处理和本地文件兼容性。
 
 ## Requirements
 
 ### Requirement: 输出路径与跳过
 
-系统 SHALL 使用可读的安全文件名处理书名目录与最终文件名，替换非法字符并去除首尾空白。
+系统 SHALL 在目标目录下按书名建目录，替换文件名中的非法字符并去除首尾空白。默认目标目录为当前目录。
 
-#### Scenario: 正常保存
+#### Scenario: 保存新卷
 
-- **WHEN** 未另行指定目标目录或格式，书名为 A，卷名为 B
-- **THEN** 在当前目录的 A 子目录保存 [Kmoe][A][B].epub，按需创建目录
+- **WHEN** 以 `epub` 格式下载书籍 A 的卷 B
+- **THEN** 保存为 `A/[Kmoe][A][B].epub`，按需创建目录
 
-#### Scenario: 已有同名文件
+#### Scenario: 同名文件已存在
 
-- **WHEN** 普通或分片传输入口发现最终文件路径已存在
-- **THEN** 上报 skipped 并返回，不获取文件来源、不执行成功回调
-- **AND** 只检查存在性，不额外验证内容
+- **WHEN** 开始传输前发现最终路径已存在
+- **THEN** 按存在性跳过，报告 `skipped`，不获取下载链接或执行完成回调
 
 ### Requirement: 单流写入
 
-普通下载 SHALL 先写入最终文件名加 .downloading 的临时文件，读取成功后再改名。
+单流下载 SHALL 使用最终文件名加 `.downloading` 保存未完成的数据，成功后再改为最终文件名。
 
-#### Scenario: 可续传文件
+#### Scenario: 恢复中断的下载
 
-- **WHEN** Direct 普通下载或 VIP Refer 普通下载发现临时文件已有 N 个字节且 N 大于 0
-- **THEN** 发出 Range 为 bytes=N- 的请求，并以追加模式写入
+- **WHEN** Direct 或 VIP 账号的 Refer 以单流开始下载，已有部分临时数据
+- **THEN** 从已有字节数继续请求
 
-#### Scenario: 不可续传文件
+#### Scenario: 无法沿用断点
 
-- **WHEN** 非 VIP Refer 走普通下载或由分片回退至单流
-- **THEN** 从头写入，不沿用原临时文件的断点
+- **WHEN** 非 VIP 账号使用 Refer 单流下载，或分片下载回退到单流
+- **THEN** 从头下载，不追加到原有临时数据
 
-#### Scenario: 取消传输
+#### Scenario: 用户取消
 
-- **WHEN** 正在单流写入或处理分片时协程被取消
-- **THEN** 传播取消，已写入的临时数据保留在磁盘
+- **WHEN** 用户取消正在进行的单流或分片下载
+- **THEN** 停止传输，保留已写入的临时数据
 
 ### Requirement: 重试预算
 
-普通正文或单个分片 SHALL 在默认 3 次重试之外先执行 1 次尝试。
+`--retry` SHALL 指定单流正文或每个分片首次尝试后的额外重试次数，默认为 3。范围探测使用[站点通用重试](../site-session/spec.md#requirement-通用异步重试)，不受此选项影响。
 
-#### Scenario: 普通请求失败
+#### Scenario: 可重试故障
 
-- **WHEN** 持续发生可重试的正文读取异常且重试数为 1
-- **THEN** 首次失败后等待再尝试一次，耗尽后上报失败并传播异常
+- **WHEN** 设置 `--retry 1`，正文读取持续失败
+- **THEN** 首次失败后再尝试一次，仍未成功则报告失败
 
-#### Scenario: 额度异常
+#### Scenario: 额度限制
 
-- **WHEN** 下载遇到明确的额度异常
-- **THEN** 向上层传播，不消耗本地传输重试预算反复请求
+- **WHEN** 站点明确报告额度不足
+- **THEN** 交由下载流程处理，不反复重试同一传输
 
 ### Requirement: 分片探测与回退
 
-分片模式 SHALL 先用 GET 请求 bytes=0-0，解析 Content-Range 以取得完整大小。
+按[传输选择规则](../download/spec.md#requirement-传输选择)尝试分片时，系统 SHALL 确认站点支持范围请求且可确定完整大小，各片共享下载并发名额。
 
-#### Scenario: 支持范围请求
+#### Scenario: 不支持分片
 
-- **WHEN** 探测通过 HTTP 状态检查，返回可解析的 0-0 范围和完整长度
-- **THEN** 按文件大小计算分片，对各片请求对应区间，正文传输共用下载并发名额
+- **WHEN** 探测请求成功，但无法确认有效范围或完整大小
+- **THEN** 复用下载链接和目标路径，按单流写入规则重新下载
 
-#### Scenario: 不支持范围请求
+#### Scenario: 探测请求失败
 
-- **WHEN** 探测通过 HTTP 状态检查，但 Content-Range 缺失、无法解析、总长度未知或区间不符
-- **THEN** 清理本次已登记的分片和合并临时文件，复用已取得的 URL，从头进行单流下载
-- **AND** 成功后沿用原目标路径，下载完成回调仅执行一次
-
-#### Scenario: 探测请求被拒绝
-
-- **WHEN** 探测返回 HTTP 416，或持续返回 HTTP 503 直至[通用重试](../site-session/spec.md)耗尽
-- **THEN** 传播请求错误，不回退到单流。正文的 `--retry` 设置不改变探测的重试预算
+- **WHEN** 探测被拒绝，或重试耗尽仍然失败
+- **THEN** 报告请求错误，不回退到单流
 
 ### Requirement: 分片合并
 
-系统 SHALL 按序号管理分片，只有所有分片的实际字节数均与预期相同时才合并。
+系统 SHALL 按顺序合并分片，只有各片长度均符合预期时才生成最终文件。
 
-#### Scenario: 部分分片存在
+#### Scenario: 复用本地分片
 
-- **WHEN** 文件 .mp.001.downloading 已部分写入
-- **THEN** 从该片起点加已有字节数继续请求，已达到预期长度的片跳过网络下载
+- **WHEN** 已存在 `.mp.001.downloading` 等临时分片
+- **THEN** 续传未完成的分片，跳过长度已达预期的分片，成功合并后清理分片
 
-#### Scenario: 分片错误或长度不符
+#### Scenario: 分片缺失或长度异常
 
-- **WHEN** 分片重试耗尽后缺片，或有分片长度超过预期
-- **THEN** 校验失败，不将不完整数据发布为最终文件
-
-#### Scenario: 分片完整
-
-- **WHEN** 所有分片长度正确
-- **THEN** 按顺序写入 .mp.downloading，改名为最终文件并清理分片
+- **WHEN** 传输结束后仍缺片，或任一分片长度不符
+- **THEN** 报告失败，不生成最终文件
 
 ### Requirement: 完成回调
 
-配置了非空 callback 时，系统 SHALL 在下载完成后用书籍 b 和卷 v 格式化并执行回调。
+配置非空 `--callback` 时，系统 SHALL 对每个新下载成功的卷执行一次回调，包括从分片回退到单流后成功的卷。
 
-#### Scenario: 回调模板引用书籍和卷信息
+#### Scenario: 引用书籍和卷信息
 
-- **WHEN** 书名为 A、卷名为 B、页数为 120，回调模板为 `notify "{b.name}" "{v.name}" {v.pages}`
-- **THEN** 执行 `notify "A" "B" 120`
-- **AND** 模板可引用书籍和卷的其他属性，如 `{b.id}`、`{b.url}`、`{v.id}` 和 `{v.size}`，没有单独的文件路径参数
+- **WHEN** 回调模板引用 `{b.name}`、`{v.name}` 或 `{v.pages}`
+- **THEN** 分别代入书名、卷名或页数后执行，`b` 和 `v` 分别提供书籍和卷的属性
 
 #### Scenario: 回调失败
 
-- **WHEN** 文件已成功落盘但回调异常
-- **THEN** 保留文件，不因回调失败重新下载
-
-#### Scenario: 分片回退后成功
-
-- **WHEN** 回退到普通下载后完成写入
-- **THEN** 由外层执行完成回调一次
+- **WHEN** 文件已保存但回调执行失败
+- **THEN** 保留文件，不重新下载

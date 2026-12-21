@@ -1,13 +1,13 @@
 # kmdr 行为基线
 
-本次基线取自提交 `99faf1a` 的 Python 命令行程序。每份规格的开头列出实现或测试依据。链接指向工作树，追溯首次导入时的行为可在该提交查看同一路径。覆盖范围不含独立的 companion 客户端、构建发布脚本或尚未实现的设计。
+初始基线取自提交 `99faf1a` 的 Python 命令行程序，覆盖用户和调用方依赖的行为。独立的 companion 客户端、构建发布脚本和未交付的设计不在范围内。
 
 ## 规格索引
 
 | 能力 | 核对重点 |
 | --- | --- |
-| [命令行](specs/cli/spec.md) | 命令入口、交互条件、并发准备与共享认证 |
-| [站点连接](specs/site-session/spec.md) | 镜像优先级、代理、请求重试 |
+| [命令行](specs/cli/spec.md) | 命令入口、必要输入与可选确认、共享认证与下载前提 |
+| [站点访问](specs/site-session/spec.md) | 镜像优先级、代理、通用重试、解析错误报告 |
 | [登录与认证](specs/authentication/spec.md) | 快速认证、登录失效、账号资料降级 |
 | [配置](specs/configuration/spec.md) | 历史配置、参数覆盖、校验与持久化 |
 | [目录查询](specs/catalog/spec.md) | 分页、精简结果、关注列表选书 |
@@ -18,7 +18,7 @@
 | [故障切换](specs/download-failover/spec.md) | 候选过滤、扣费通知及换号条件 |
 | [文件传输](specs/file-transfer/spec.md) | 跳过、断点、分片、降级及回调 |
 | [工具调用](specs/toolcall/spec.md) | NDJSON、解析阶段协议、错误与脱敏 |
-| [后台下载](specs/background-download/spec.md) | 子进程、日志重建、等待及终态 |
+| [后台下载](specs/background-download/spec.md) | 任务提交、进度查询、等待及终态 |
 
 ## 如何使用基线
 
@@ -47,4 +47,8 @@ python -m pytest -q -p no:cacheprovider tests --ignore=tests/test_kmdr_download.
 
 ## 后续维护
 
-保留当前已交付行为在 `specs/`。新提案及行为差异放入 `changes/`，验证实现后再同步和归档。仅修改内部结构时，可复用现有行为场景做回归核对。尚未交付的目标不写入正式规格。
+用“替换实现后，调用方仍能验证什么”判断规格的粒度。保留输入、结果、错误和兼容边界。例如，书籍详情需要提供查询卷列表的 Book Hash，站点脚本的不同写法由解析测试覆盖。
+
+跨命令共用的规则在所属能力中定义一次。其他规格链接到对应需求，只说明触发条件、特有结果和例外。例如，[交互条件](specs/cli/spec.md#requirement-交互条件)统一定义必要输入缺失时的处理，[选卷](specs/volume-selection/spec.md#requirement-交互选卷)说明用户如何选择，[下载](specs/download/spec.md#requirement-实际下载前提示)说明跳过额度确认后能否继续。
+
+新提案及行为差异放入 `changes/`，验证实现后再同步和归档。仅修改内部结构时，复用现有行为场景做回归核对。

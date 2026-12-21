@@ -2,66 +2,53 @@
 
 ## Purpose
 
-记录命令行卷索引和交互行号的区别，以及过滤和截取的顺序。
-
-基线依据：[`ArgsFilterPicker.py`](../../../src/kmdr/module/picker/ArgsFilterPicker.py)、[`DefaultVolPicker.py`](../../../src/kmdr/module/picker/DefaultVolPicker.py)、[`utils.py`](../../../src/kmdr/module/picker/utils.py)、[`test_utils_resolve_volme.py`](../../../tests/test_utils_resolve_volme.py)。
+用户可通过命令行按卷索引筛选，也可以在终端按行号选卷。两种方式对编号和全部选中的含义不同，结果均保留站点顺序。
 
 ## Requirements
 
 ### Requirement: 卷表达式
 
-选卷表达式 SHALL 支持 all、正整数、两端包含的范围以及逗号分隔的组合。
+选卷表达式 SHALL 支持 `all`、正整数、包含两端的范围和逗号分隔的组合。
 
-#### Scenario: 范围与去重
+#### Scenario: 重叠范围
 
-- **WHEN** 表达式为 1-3,3,5
-- **THEN** 解析结果包含 1、2、3、5，重叠部分不重复
+- **WHEN** 输入 `1-3,3,5`
+- **THEN** 选取 1、2、3、5，重叠编号只计一次
 
 #### Scenario: 无效编号
 
-- **WHEN** 输入 0、倒序范围、空范围端点或非数字卷号
+- **WHEN** 输入 0、倒序范围、缺少端点的范围或无效卷号
 - **THEN** 报告参数解析错误 12
 
 ### Requirement: 参数选卷
 
-提供 --volume 时，系统 SHALL 依次按卷类型、卷索引、最大体积和数量限制筛选，保留原始列表顺序。
+`--volume` SHALL 按卷索引匹配。`--vol-type` 支持单行本 `vol`（默认）、番外 `extra`、连载 `seri` 和不限类型 `all`。
 
-#### Scenario: 默认卷类型
+#### Scenario: 全部与指定类型
 
-- **WHEN** 执行 download --volume all 且没有指定 --vol-type
-- **THEN** 返回全部单行本，排除番外和连载
+- **WHEN** 只指定 `--volume all`
+- **THEN** 选中全部单行本，不包含番外和连载
 
-#### Scenario: 指定类型和索引
+#### Scenario: 连载索引
 
-- **WHEN** 传入 --vol-type seri --volume 12
-- **THEN** 仅选择卷索引为 12 的连载记录，连载索引表示起始话数
-- **AND** vol、extra 和 all 分别指定单行本、番外和不限类型
+- **WHEN** 指定 `--vol-type seri --volume 12`
+- **THEN** 只选起始话数为 12 的连载，未匹配时返回空列表
 
-#### Scenario: 大小和数量
+#### Scenario: 大小和数量限制
 
-- **WHEN** 依次有大小为 12、10、8 MB 的三卷符合索引和类型，指定 --max-size 10 --limit 1
-- **THEN** 选择大小为 10 MB 的卷，等于上限时保留
-
-#### Scenario: 无匹配结果
-
-- **WHEN** 所有卷均被过滤
-- **THEN** 返回空集合，交给下载流程处理
+- **WHEN** 符合类型和索引的卷依次为 12、10、8 MB，指定 `--max-size 10 --limit 1`
+- **THEN** 在不超过 10 MB 的卷中取第一卷，即 10 MB 的卷
 
 ### Requirement: 交互选卷
 
-未提供 --volume 时，系统 SHALL 在可交互终端展示已有的卷列表，用从 1 开始的行号选择。
+未指定 `--volume` 时，系统 SHALL 按 [CLI 必要输入规则](../cli/spec.md#requirement-交互条件)要求用户选卷。行号从 1 开始，忽略越界行号。
 
-#### Scenario: 行号和卷索引不同
+#### Scenario: 行号与索引不同
 
 - **WHEN** 第三行的卷索引为 12，用户输入 3
-- **THEN** 选中第三行对应的卷，忽略超出表格范围的行号
+- **THEN** 选中第三行对应的卷
 
-#### Scenario: 默认选择
+#### Scenario: 接受默认选择
 
-- **WHEN** 用户接受默认 all
-- **THEN** 返回本次展示的全部卷，包含不同类型
-
-#### Scenario: 非交互调用
-
-- **WHEN** 已经取得详情但未提供 --volume 且无法交互
-- **THEN** 以业务错误 43 结束选卷
+- **WHEN** 用户在选卷提示中接受默认值 `all`
+- **THEN** 选中列表中展示的全部卷，包括番外和连载

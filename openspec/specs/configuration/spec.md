@@ -2,90 +2,72 @@
 
 ## Purpose
 
-记录用户目录中的 JSON 配置、选项合并规则及增删操作。
-
-基线依据：[`defaults.py`](../../../src/kmdr/core/defaults.py)、[`bases.py`](../../../src/kmdr/core/bases.py)、[`registry.py`](../../../src/kmdr/core/registry.py)、[`structure.py`](../../../src/kmdr/core/structure.py)、[`OptionSetter.py`](../../../src/kmdr/module/configurer/OptionSetter.py)、[`option_validate.py`](../../../src/kmdr/module/configurer/option_validate.py)、[`OptionLister.py`](../../../src/kmdr/module/configurer/OptionLister.py)、[`test_kmdr_config_option.py`](../../../tests/test_kmdr_config_option.py)。
+用户可以保存常用下载选项、镜像及登录信息，也可以在单次命令中覆盖默认值。已有配置在升级后应继续可读。
 
 ## Requirements
 
 ### Requirement: 配置读写
 
-系统 SHALL 在用户目录以 .kmdr 保存 option、username、cookie、base_url 和 cred_pool。
+系统 SHALL 在用户目录的 `.kmdr` JSON 文件中保存 `option`、`username`、`cookie`、`base_url` 和 `cred_pool`。每次 `config` 调用执行一项配置操作。
 
-#### Scenario: 首次使用
+#### Scenario: 初次使用
 
-- **WHEN** 配置文件不存在且目录可写
-- **THEN** 初始化并保存默认配置，未指定站点时使用默认镜像
+- **WHEN** 没有配置文件且用户目录可写
+- **THEN** 保存默认配置并使用默认镜像
 
-#### Scenario: 读取历史凭证
+#### Scenario: 兼容历史凭证
 
-- **WHEN** 旧配置中的凭证未包含 quota_known
-- **THEN** 默认按额度已知处理
+- **WHEN** 已保存的凭证缺少 `quota_known`
+- **THEN** 按额度已知处理
 
-#### Scenario: 查询与设置镜像
+#### Scenario: 保存并查看镜像
 
-- **WHEN** 执行 `kmdr config --base-url https://example.com`，随后执行 `kmdr --mode toolcall config --list-option`
-- **THEN** 返回保存的 base_url 字符串 `https://example.com` 和当前 option
-- **AND** 设置时不探测站点，保存成功不代表该地址可用
-
-#### Scenario: 同一命令指定多个配置操作
-
-- **WHEN** 同一次 config 调用同时指定设置镜像和写入选项两种操作
-- **THEN** 只执行其中一项。需要两项都生效时，分别执行两条命令
+- **WHEN** 用 `config --base-url` 保存镜像后执行 `config --list-option`
+- **THEN** 返回保存的镜像及当前选项，`toolcall` 对应字段为 `base_url` 和 `option`。设置时不验证站点可用性
 
 ### Requirement: 选项校验
 
-执行 `config --set` 选项写入时，系统 SHALL 按输入顺序处理 key=value，按首个等号切分，去除键值两端空白并按键校验。
+`config --set` SHALL 按输入顺序校验并保存 `key=value`，忽略键值首尾空白，保留值中的等号，跳过没有等号的项。
 
-#### Scenario: 保存有效选项
+#### Scenario: 有效选项
 
-- **WHEN** 提供 num_workers=4、retry=0、format=EPUB 和非空 callback
-- **THEN** 保存整数 4、整数 0、小写 epub 和回调文本
+- **WHEN** 设置已存在且可写的目录、正整数并发数、非负重试数、非空代理或回调，或指定[支持的下载格式](../download/spec.md#requirement-下载方式)
+- **THEN** 保存对应选项，格式统一为小写，使用相对目录时提示用户
 
-#### Scenario: 无效配置
+#### Scenario: 部分选项无效
 
-- **WHEN** 遇到不支持的键、非正并发数、负重试数、空代理、空回调或无效格式
-- **THEN** 抛出校验错误 41，已成功写入的前序选项仍会保存
-
-#### Scenario: 目录校验
-
-- **WHEN** 提供 dest
-- **THEN** 接受已存在且可写的目录，相对路径只触发提示，其他无效目录校验失败
-
-#### Scenario: 缺少等号
-
-- **WHEN** 一组 --set 参数中某项缺少等号
-- **THEN** 跳过该项，继续处理后续选项
+- **WHEN** 一组设置中出现未知选项或无效值
+- **THEN** 报告校验错误 41，保留此前已保存的选项
 
 ### Requirement: 参数优先级
 
-合并持久化设置时，系统 SHALL 仅填充当前命令已定义且值为 None 的参数。
+本次显式指定的下载选项 SHALL 优先于持久化选项，缺少两者时使用程序默认值。
 
-#### Scenario: 命令行覆盖
+#### Scenario: 临时覆盖
 
-- **WHEN** 配置保存 retry=5 且下载显式指定 --retry 0
-- **THEN** 本次重试值为 0，不修改已保存的 5
+- **WHEN** 已保存 `retry=5`，本次下载指定 `--retry 0`
+- **THEN** 本次不重试正文传输，保存值仍为 5
 
-#### Scenario: 应用默认值
+#### Scenario: 默认下载设置
 
-- **WHEN** 下载没有显式传入格式或并发数
-- **THEN** 优先使用已保存选项，均缺失时使用 epub 和 8 个并发名额
+- **WHEN** 命令和配置均未设置格式及并发数
+- **THEN** 使用 `epub` 和 8 个并发名额
 
 ### Requirement: 删除与清空
 
-系统 SHALL 区分删除单个选项、清空指定类别和重置全部配置。
+`config` SHALL 支持删除单个选项、按类别清空或重置全部配置。
 
-#### Scenario: 只删除选项
+#### Scenario: 删除下载选项
 
-- **WHEN** 运行 config --unset retry 或 --delete retry
-- **THEN** 删除已保存的 retry，保留其他选项，缺少此键时无变化
+- **WHEN** 使用 `--unset` 或 `--delete` 指定选项
+- **THEN** 只删除该项，缺少该项时保持原样
 
-#### Scenario: 清除当前登录
+#### Scenario: 清除登录
 
-- **WHEN** 运行 config --clear cookie
-- **THEN** 清空当前用户名及 Cookie，保留凭证池、选项和镜像
+- **WHEN** 执行 `--clear cookie`
+- **THEN** 只清除当前用户名及 Cookie，保留凭证池、下载选项和镜像
 
-#### Scenario: 按范围重置
+#### Scenario: 按范围清空
 
-- **WHEN** 运行 config --clear option 或 config --clear all
-- **THEN** 前者只清除选项，后者将包括凭证池在内的整份配置重置为默认值
+- **WHEN** 执行 `--clear option` 或 `--clear all`
+- **THEN** 前者仅清空下载选项，后者重置全部配置，包括凭证池

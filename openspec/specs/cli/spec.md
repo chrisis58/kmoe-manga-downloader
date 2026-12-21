@@ -2,71 +2,58 @@
 
 ## Purpose
 
-描述 kmdr 单次命令执行、交互边界及各步骤的依赖。
-
-基线依据：[`main.py`](../../../src/kmdr/main.py)、[`defaults.py`](../../../src/kmdr/core/defaults.py)、[`registry.py`](../../../src/kmdr/core/registry.py)、[`console.py`](../../../src/kmdr/core/console.py)。
+一次 kmdr 调用执行一项命令。这里约定命令和参数的含义、何时可以要求用户输入，以及开始下载前需要满足的条件。
 
 ## Requirements
 
 ### Requirement: 命令入口
 
-命令行 SHALL 根据子命令执行对应操作。默认模式为 interactive，可用全局 --mode 切换到 log 或 toolcall。
+命令行 SHALL 按子命令执行操作，默认使用 `interactive` 模式，可用全局 `--mode` 切换到 `log` 或 [`toolcall`](../toolcall/spec.md)。
 
-#### Scenario: 查看版本
+#### Scenario: 查看帮助
 
-- **WHEN** 运行 kmdr version
-- **THEN** 输出当前版本，不启动站点会话
+- **WHEN** 未指定子命令
+- **THEN** 显示帮助
 
 #### Scenario: 本地操作
 
-- **WHEN** 运行 config 或 progress
-- **THEN** 交给配置处理或本地任务查询，无需先认证
+- **WHEN** 未连接站点或未登录
+- **THEN** 仍可用 `version` 查看版本、用 `config` 管理配置或用 `progress` 查询本地任务
 
-#### Scenario: 显示帮助
+#### Scenario: 同名参数
 
-- **WHEN** 正常解析后没有指定子命令
-- **THEN** 显示命令帮助
+- **WHEN** 用户在不同位置指定 `-v`
+- **THEN** 全局 `-v` 开启详细输出，`download -v` 指定选卷表达式
 
 ### Requirement: 交互条件
 
-系统 SHALL 仅在 interactive 模式且控制台可交互时启用交互提示。
+CLI 的所有命令 SHALL 仅在 `interactive` 模式且终端支持交互时请求用户输入。在 `log`、`toolcall` 模式或不支持交互的终端中，均不得提示或等待用户输入。
 
-#### Scenario: 非交互下载
+#### Scenario: 允许交互
 
-- **WHEN** log 或 toolcall 模式下的前台下载已建立站点会话，未提供书籍 URL，且认证未在交互选书检查前失败
-- **THEN** 报告无法交互选书，业务错误码为 43
+- **WHEN** 模式为 `interactive`、终端支持交互，且当前步骤需要用户输入
+- **THEN** 按该业务的提示和默认值规则获取输入
 
-#### Scenario: 准备阶段先行失败
+#### Scenario: 必要输入缺失
 
-- **WHEN** 未提供书籍 URL，建立会话时所有镜像均不可用
-- **THEN** 报告初始化错误 11，尚未进入选书阶段
+- **WHEN** 当前步骤缺少必需的用户输入，且不允许交互
+- **THEN** 报告无法交互错误 43，停止该操作
 
-#### Scenario: 认证先于选书失败
+#### Scenario: 可选确认
 
-- **WHEN** 会话建立成功，普通认证缺少 Cookie 或快速认证缺少当前账号的可用凭证，登录错误先于选书错误传播
-- **THEN** 报告登录错误 21，不启动下载
-
-#### Scenario: 参数位置
-
-- **WHEN** 全局 -v 与 download 子命令的 -v 分别出现
-- **THEN** 前者启用详细输出，后者提供卷选择表达式
+- **WHEN** 不允许交互，且当前步骤的确认可以跳过
+- **THEN** 跳过提示，按该业务的非交互规则继续处理
 
 ### Requirement: 共享认证结果
 
-搜索和前台下载 SHALL 允许认证与资料准备并发执行，在同一次操作中共享认证结果。
+搜索和前台下载 SHALL 在同一次命令中复用[认证结果](../authentication/spec.md)。
 
-#### Scenario: 关键词查询
+#### Scenario: 下载准备就绪
 
-- **WHEN** 执行 search 并且目录查询需要账号
-- **THEN** 目录查询等待本次认证的结果，凭证用于发出搜索请求
-
-#### Scenario: 下载准备
-
-- **WHEN** 执行 download 并提供书籍链接
-- **THEN** 同时启动认证和书籍详情查询，取得凭证及卷列表后选卷
-- **AND** 把本次凭证、书籍及已选卷交给选中的下载器
+- **WHEN** 已取得本次凭证、书籍详情和卷列表
+- **THEN** 按[选卷规则](../volume-selection/spec.md)确定下载范围，仅对选中的卷预览或下载
 
 #### Scenario: 准备失败
 
-- **WHEN** 认证或列卷抛出未被降级处理的业务错误
-- **THEN** 向入口报告最先传播的异常，不进入下载器执行阶段
+- **WHEN** 建立站点连接、认证或查询书籍失败，且无法继续
+- **THEN** 报告相应错误，不启动文件传输
