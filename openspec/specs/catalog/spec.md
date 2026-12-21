@@ -1,0 +1,56 @@
+# 搜索与关注列表
+
+## Purpose
+
+描述搜索分页、精简输出和无链接选书时的关注列表处理。
+
+基线依据：[`SearchCataloger.py`](../../../src/kmdr/module/cataloger/SearchCataloger.py)、[`FollowedCataloger.py`](../../../src/kmdr/module/cataloger/FollowedCataloger.py)、[`utils.py`](../../../src/kmdr/module/cataloger/utils.py)、[`CatalogGuidedLister.py`](../../../src/kmdr/module/lister/CatalogGuidedLister.py)、[`test_download_degradation.py`](../../../tests/test_download_degradation.py)。
+
+## Requirements
+
+### Requirement: 关键词搜索
+
+search SHALL 使用本次认证凭证，按关键字和页码请求书籍列表。
+
+#### Scenario: 默认页
+
+- **WHEN** 未指定 -p 且网页缺少总页数信息
+- **THEN** 请求第 1 页，总页数按 1 处理
+
+#### Scenario: 结构化分页
+
+- **WHEN** 以 toolcall 请求搜索结果
+- **THEN** 返回 total_pages、page、count 和 books，count 为本页结果数量
+
+#### Scenario: 精简搜索
+
+- **WHEN** 在 toolcall 搜索中同时传入 --minimal
+- **THEN** 每本书只包含 name 和 url，保留分页与计数
+
+### Requirement: 关注列表解析
+
+系统 SHALL 保留有有效链接的书籍，区分缺少可选信息和无法识别的页面。
+
+#### Scenario: 部分记录缺失
+
+- **WHEN** 有效书籍缺少作者或更新状态，同时存在缺少链接的行
+- **THEN** 保留有链接的书籍，缺失的可选字段使用空字符串，跳过无效行
+
+#### Scenario: 无可识别记录
+
+- **WHEN** 页面缺少预期的列表行，或所有行均无法提取有效书籍
+- **THEN** 报告解析错误 53，区分 FOLLOW_ROWS_MISSING 和 FOLLOW_BOOKS_UNRESOLVABLE
+
+### Requirement: 交互选书
+
+未提供书籍链接时，下载流程 SHALL 在可交互环境中从关注列表选择一本书。
+
+#### Scenario: 指定列表序号
+
+- **WHEN** 用户在有结果的列表中选择第 2 行
+- **THEN** 使用第二本书的链接查询详情，并保留来自目录的作者、状态和最后更新信息
+
+#### Scenario: 目录返回空集合
+
+- **WHEN** 选书流程收到空书单
+- **THEN** 报告空结果错误 42，不再要求输入序号

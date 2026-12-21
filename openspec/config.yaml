@@ -1,0 +1,15 @@
+schema: spec-driven
+skillsScope: project
+
+context: |
+  使用简体中文撰写正文，保留 OpenSpec 结构化标题、SHALL、WHEN、THEN 及代码标识符。
+  openspec/specs 记录 kmdr 已交付的行为。新设计和待确认的行为留在 changes 中。
+  涉及兼容性的改动需核对 CLI、toolcall、用户配置、凭证池和本地下载文件。
+  示例只使用虚构账号和占位值，避免在文档及日志中记录真实凭证。
+
+rules:
+  specs:
+    - 以可观察行为描述需求，区分成功、失败与必要的降级场景。
+    - 修改现有行为时，说明受影响的接口和兼容边界。
+  tasks:
+    - 标明验证方式。测试隔离用户配置与下载目录，区分离线测试和依赖真实站点的测试。
