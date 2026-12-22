@@ -6,23 +6,50 @@
 
 ## Requirements
 
-### Requirement: 池级准备
+### Requirement: 下载前刷新
 
-启用凭证池时，预览和下载 SHALL 按[刷新与统计规则](../credential-pool/spec.md#requirement-刷新与统计)估算余额，计入默认账号和其他活跃账号，同名账号只计一次。
+启用凭证池时，预览和下载 SHALL 在[刷新范围](../credential-pool/spec.md#requirement-刷新范围)内按需更新账号状态。
 
 #### Scenario: 快速认证后预览
 
 - **WHEN** 账号需要刷新且已过冷却期
-- **THEN** 即使使用快速认证，预览仍可联网刷新。合计未知时仍允许预览
+- **THEN** 即使使用快速认证，预览仍可联网刷新
+
+### Requirement: 下载额度估算
+
+预览和下载 SHALL 将默认账号与其他活跃账号计入[余额汇总](../credential-pool/spec.md#requirement-汇总可用余额)。
+
+#### Scenario: 默认账号也在池中
+
+- **WHEN** 默认账号与池中活跃账号同名
+- **THEN** 该账号的余额只计一次
+
+#### Scenario: 合计未知
+
+- **WHEN** 无法确定本次合计余额
+- **THEN** 仍允许预览
+
+### Requirement: 凭证池状态保存
+
+使用凭证池预览或下载后，系统 SHALL 尝试保存更新后的凭证池状态。
 
 #### Scenario: 保存失败
 
 - **WHEN** 无法保存更新后的凭证池
 - **THEN** 报告保存失败，保留本次预览或下载结果
 
+### Requirement: 单账号目标并发量
+
+系统 SHALL 支持按总并发数的比例设置单账号目标并发量。
+
+#### Scenario: 单账号使用全部并发名额
+
+- **WHEN** 允许单账号使用全部下载并发名额
+- **THEN** 单账号的目标并发量等于本次下载的总并发数
+
 ### Requirement: 执行期预留
 
-系统 SHALL 在每卷下载时依照[候选顺序](../credential-pool/spec.md#requirement-候选顺序)尝试预留额度，支持按总并发数的比例设置单账号目标并发量。
+系统 SHALL 在每卷下载时依照[候选顺序](../credential-pool/spec.md#requirement-候选顺序)尝试[预留额度](../credential-pool/spec.md#requirement-预留下载额度)。
 
 #### Scenario: 本地余额不足
 
@@ -31,7 +58,7 @@
 
 ### Requirement: 本地用量确认
 
-系统 SHALL 将本地用量与文件保存结果分开处理，按[本地配额事务](../credential-pool/spec.md#requirement-本地配额事务)结算。本地记录无法证明站点实际扣费。
+系统 SHALL 将本地用量与文件保存结果分开处理，按[预留结算规则](../credential-pool/spec.md#requirement-结算预留额度)记账。本地记录无法证明站点实际扣费。
 
 #### Scenario: 传输未完成
 

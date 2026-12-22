@@ -15,11 +15,20 @@
 - **WHEN** 首选地址无法访问或只返回重定向
 - **THEN** 继续寻找可用镜像，全部不可用时报告初始化错误 11
 
-### Requirement: 会话参数
+### Requirement: 代理访问
 
-系统 SHALL 支持代理和随机请求标识，下载代理遵循[配置优先级](../configuration/spec.md#requirement-参数优先级)。
+系统 SHALL 支持通过指定代理访问站点，下载代理遵循[配置优先级](../configuration/spec.md#requirement-参数优先级)。
 
 #### Scenario: 使用代理访问
+
+- **WHEN** 本次操作指定了代理
+- **THEN** 通过指定代理访问站点
+
+### Requirement: 随机请求标识
+
+系统 SHALL 支持在访问站点时使用随机 User-Agent。
+
+#### Scenario: 同时使用代理和随机请求标识
 
 - **WHEN** 本次操作指定了代理并启用随机请求标识
 - **THEN** 通过指定代理访问站点，并使用随机 User-Agent

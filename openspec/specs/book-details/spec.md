@@ -6,9 +6,18 @@
 
 ## Requirements
 
-### Requirement: 详情读取
+### Requirement: 书籍链接与来源信息
 
-系统 SHALL 支持移动版和桌面版书籍链接，保留原链接以及[关注列表](../catalog/spec.md#requirement-关注列表解析)已提供的作者、状态和更新时间。
+系统 SHALL 支持移动版和桌面版书籍链接，保留原链接和已有的书籍资料。
+
+#### Scenario: 从关注列表读取详情
+
+- **WHEN** [关注列表](../catalog/spec.md#requirement-关注列表解析)已提供作者、状态和更新时间
+- **THEN** 详情保留这些信息及原书籍链接
+
+### Requirement: 受限内容访问
+
+系统 SHALL 允许通过本次认证访问受限书籍，区分访问受限与详情数据损坏。
 
 #### Scenario: 内容受限
 
