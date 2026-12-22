@@ -1,54 +1,44 @@
 # kmdr 行为基线
 
-初始基线取自提交 `99faf1a` 的 Python 命令行程序，覆盖用户和调用方依赖的行为。独立的 companion 客户端、构建发布脚本和未交付的设计不在范围内。
+这 13 份规格记录用户和调用方在使用 kmdr 时可以依赖的行为。初始基线来自提交 `99faf1a`，范围包括已交付的命令行、后台下载和工具调用协议。独立的 companion 客户端、构建发布脚本和未交付的设计不在范围内。
 
-## 规格索引
+## 业务需求与约束
 
-| 能力 | 核对重点 |
+| 需要判断的问题 | 规格 |
 | --- | --- |
-| [命令行](specs/cli/spec.md) | 命令入口、必要输入与可选确认、共享认证与下载前提 |
-| [站点访问](specs/site-session/spec.md) | 镜像优先级、代理、通用重试、解析错误报告 |
-| [登录与认证](specs/authentication/spec.md) | 快速认证、登录失效、账号资料降级 |
-| [配置](specs/configuration/spec.md) | 历史配置、参数覆盖、校验与持久化 |
-| [目录查询](specs/catalog/spec.md) | 分页、精简结果、关注列表选书 |
-| [书籍详情](specs/book-details/spec.md) | 移动链接、卷记录解析、可选字段 |
-| [选卷](specs/volume-selection/spec.md) | 交互行号、卷索引、过滤顺序 |
-| [下载](specs/download/spec.md) | 预览、额度提示、下载方式与多卷汇总 |
-| [凭证池](specs/credential-pool/spec.md) | 管理、刷新、调度及本地额度事务 |
-| [故障切换](specs/download-failover/spec.md) | 候选过滤、扣费通知及换号条件 |
-| [文件传输](specs/file-transfer/spec.md) | 跳过、断点、分片、降级及回调 |
-| [工具调用](specs/toolcall/spec.md) | NDJSON、解析阶段协议、错误与脱敏 |
-| [后台下载](specs/background-download/spec.md) | 任务提交、进度查询、等待及终态 |
+| 本次设置和已保存的偏好如何生效？首选站点不可用时怎么办？ | [本地配置](specs/configuration/spec.md) · [站点访问](specs/site-session/spec.md) |
+| 何时可以复用登录信息？余额未知时还能否下载？ | [认证与账号状态](specs/authentication/spec.md) |
+| 如何找到书籍？怎样区分空书单、内容受限和数据损坏？ | [搜索与关注列表](specs/catalog/spec.md) · [书籍详情与卷列表](specs/book-details/spec.md) |
+| 哪些卷会入选？预览估算和下载前检查分别计算哪些卷？ | [选卷与过滤](specs/volume-selection/spec.md) · [下载计划与执行](specs/download/spec.md) |
+| 多账号如何分配额度？哪些失败允许换号？ | [凭证池](specs/credential-pool/spec.md) · [下载故障切换](specs/download-failover/spec.md) |
+| 何时跳过、续传或重新下载？哪些卷会触发回调？ | [文件传输与回调](specs/file-transfer/spec.md) |
+| 提交成功、等待结束和下载完成分别意味着什么？ | [后台下载与进度查询](specs/background-download/spec.md) |
 
-## 如何使用基线
+## 前端契约
 
-- 以场景中的前置条件判断适用范围。站点会话、认证和选书都可能失败，命令最终报告的错误取决于实际执行路径。
-- 区分本地额度结算、站点业务响应和文件落盘。单卷传输异常、批次汇总、后台查询结果及进程退出码也各有含义。
-- 基线仍覆盖已交付的 toolcall、NDJSON 和后台下载。记录当前行为不代表未来版本必须保留旧协议或复现已知缺陷。
-- 可在本地用 `openspec/known-issues.md` 记录复现条件、实现偏差和处置状态。该清单不随仓库分发，阅读规格与执行校验均无需此文件。
+- [命令行](specs/cli/spec.md)定义输入的作用范围、交互条件、操作选择和结果展示。
+- [工具调用输出](specs/toolcall/spec.md)定义现有 `toolcall` 模式下如何读取 NDJSON 进度、判定结果和保护敏感信息。
+
+## 维护原则
+
+判断一条规则是否值得写进规格，可以先问 **如果这条规则改变，用户或调用方会看到什么差异？** 保留影响选择、结果、错误、持久化数据或兼容性的约束。场景只需说明容易误解的条件和可观察的结果。
+
+以[书籍详情](specs/book-details/spec.md)为例，规格说明从详情页取得查询卷列表所需的 Book Hash，以及缺失时如何报告。源码决定怎样提取，测试用不同的页面样本验证兼容性。具体命令和参数写法见命令帮助和[项目使用说明](../README.md)。
+
+共用规则只在所属能力定义一次，其他规格引用并补充差异。业务规格说明操作本身，前端规格说明用户如何发起操作、补充输入和读取结果。
+
+计划改变行为时，在 `changes/` 中说明差异，验证实现后再同步并归档。内部重构沿用现有行为基线。已知缺陷及其复现条件可记入本地 `openspec/known-issues.md`，该文件不随仓库分发。
 
 ## 本地核对
 
-本次使用 OpenSpec 2.4.1、Node.js 24.13.0 和项目级 Codex Skills。使用 npm 运行该版本的 CLI 需要 Node.js 22.20.0 或更高版本。仓库无需添加 Node.js 运行时依赖。
+使用 OpenSpec 校验规格结构。
 
 ```sh
-npx --yes @fission-ai/openspec@2.4.1 list --specs
 npx --yes @fission-ai/openspec@2.4.1 validate --all --strict --no-interactive
-npx --yes @fission-ai/openspec@2.4.1 doctor
 ```
 
-初次核对在隔离的用户目录和临时下载目录中运行离线测试。执行前将测试进程的 `HOME`、`USERPROFILE` 和 `KMDR_TEST_DIR` 指向临时空目录，避免读写真实的 `~/.kmdr`。
+核对实现时，将测试进程的 `HOME`、`USERPROFILE` 和 `KMDR_TEST_DIR` 指向临时空目录，避免读写真实的 `~/.kmdr`。以下命令只运行离线测试，无法验证真实站点、账号或文件下载。
 
 ```sh
 python -m pytest -q -p no:cacheprovider tests --ignore=tests/test_kmdr_download.py
 ```
-
-该命令排除了依赖真实站点和账号的下载集成测试。规格校验、源码核对和离线测试不能证明线上镜像、登录或文件下载仍然可用。
-
-## 后续维护
-
-用“替换实现后，调用方仍能验证什么”判断规格的粒度。保留输入、结果、错误和兼容边界。例如，书籍详情需要提供查询卷列表的 Book Hash，站点脚本的不同写法由解析测试覆盖。
-
-跨命令共用的规则在所属能力中定义一次。其他规格链接到对应需求，只说明触发条件、特有结果和例外。例如，[交互条件](specs/cli/spec.md#requirement-交互条件)统一定义必要输入缺失时的处理，[选卷](specs/volume-selection/spec.md#requirement-交互选卷)说明用户如何选择，[下载](specs/download/spec.md#requirement-实际下载前提示)说明跳过额度确认后能否继续。
-
-新提案及行为差异放入 `changes/`，验证实现后再同步和归档。仅修改内部结构时，复用现有行为场景做回归核对。

@@ -2,48 +2,38 @@
 
 ## Purpose
 
-用户可以提交后台下载并通过任务 ID 查询各卷进度。提交成功只表示任务已经启动，最终结果需另行查询。
+用户可以提交下载后离开，之后凭任务标识查询进度。调用方需要分别判断任务是否已启动、是否产生最终结果，以及各卷是否成功。
 
 ## Requirements
 
 ### Requirement: 后台启动
 
-`download -b` 或 `--background` SHALL 按指定的下载参数在后台执行，启动后立即返回。后台任务始终适用 [CLI 非交互规则](../cli/spec.md#requirement-交互条件)，即使从可交互终端启动也一样。
+系统 SHALL 支持在后台执行指定的下载任务，提交方无需等待文件传输完成。
 
-#### Scenario: 创建任务
+#### Scenario: 任务已启动
 
 - **WHEN** 后台任务启动成功
-- **THEN** 返回任务 ID 和进程 ID，`toolcall` 对应字段为 `task_id` 和 `pid`，无需等待下载结束
+- **THEN** 立即返回可供后续查询的任务标识，下载结果以任务最终报告为准
 
 ### Requirement: 读取任务
 
-`progress <task_id>` SHALL 返回每卷最近一次报告的进度，并根据任务的最终结果判断完成状态。
+系统 SHALL 按任务标识提供各卷最近一次报告的进度。找不到任务记录时报告错误 45。
 
-#### Scenario: 任务不存在
+#### Scenario: 已有进度但缺少最终结果
 
-- **WHEN** 找不到该任务的本地记录
-- **THEN** 报告错误 45
+- **WHEN** 已收到卷进度，任务仍未提供最终结果
+- **THEN** 按未完成处理，即使部分卷已下载成功
 
-#### Scenario: 尚无最终结果
+#### Scenario: 已有最终结果
 
-- **WHEN** 任务已有进度但未报告最终结果
-- **THEN** `toolcall` 返回 `is_finished=false` 和按卷名索引的 `volumes`，同卷只保留最新状态
-
-#### Scenario: 任务完成
-
-- **WHEN** 任务返回成功的下载汇总
-- **THEN** `toolcall` 返回 `is_finished=true`、`volumes` 以及[下载汇总字段](../download/spec.md#requirement-卷级汇总)
-
-#### Scenario: 任务失败
-
-- **WHEN** 任务返回非零业务码
-- **THEN** 查询报告任务失败，`toolcall` 的业务码为 10，`msg` 保留原错误码和错误说明
+- **WHEN** 任务已报告最终结果
+- **THEN** 成功时提供各卷进度和[批次汇总](../download/spec.md#requirement-卷级汇总)，失败时保留任务原始错误码和说明
 
 ### Requirement: 等待查询
 
-`progress --wait` SHALL 接受 0 到 60 的整数秒，默认 0 表示立即查询。
+系统 SHALL 允许立即查询或限时等待，获得最终结果后提前返回。
 
-#### Scenario: 等待终态
+#### Scenario: 等待时间结束
 
-- **WHEN** 指定正数等待时间
-- **THEN** 发现最终结果时立即返回，等待结束仍未完成时返回最近进度
+- **WHEN** 等待结束仍未收到最终结果
+- **THEN** 返回最近进度，不因等待结束将下载判为失败
