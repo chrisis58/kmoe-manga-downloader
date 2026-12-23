@@ -53,12 +53,22 @@ CLI SHALL 隐藏用户交互输入的密码。
 
 ### Requirement: 余额不足确认
 
-CLI SHALL 按[交互条件](#requirement-交互条件)决定是否请求用户确认超出余额的下载。
+当[下载前额度检查](../download/spec.md#requirement-下载前额度检查)判定余额不足时，CLI SHALL 按[交互条件](#requirement-交互条件)决定是否请求确认。无法交互时跳过确认，继续尝试下载。
 
-#### Scenario: 余额不足时确认
+#### Scenario: 交互确认
 
-- **WHEN** [下载前额度检查](../download/spec.md#requirement-下载前额度检查)判定余额不足
-- **THEN** 允许交互时询问是否继续，默认拒绝。无法交互时跳过确认，允许尝试下载
+- **WHEN** 余额不足且允许交互
+- **THEN** 询问是否继续，默认拒绝。用户拒绝时不启动文件传输
+
+#### Scenario: 非交互式前台下载
+
+- **WHEN** 余额不足，前台下载使用日志模式，或使用交互模式但终端不支持交互
+- **THEN** 在日志中警告额度可能不足，随后继续尝试下载
+
+#### Scenario: 工具调用或后台下载
+
+- **WHEN** 余额不足且下载通过工具调用或后台任务执行
+- **THEN** 继续尝试下载，按[工具调用输出规则](../toolcall/spec.md#requirement-结果与进度分流)抑制常规日志警告
 
 ### Requirement: 选书
 
