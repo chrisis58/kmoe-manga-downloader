@@ -57,7 +57,8 @@ class SessionContext:
 
     @property
     def _base_url(self) -> str:
-        return base_url_var.get()
+        override = base_url_var.get()
+        return InnerConfigurer().base_url if override is None else override
 
     @_base_url.setter
     def _base_url(self, value: str):

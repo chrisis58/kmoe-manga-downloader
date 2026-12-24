@@ -1,7 +1,8 @@
 from collections.abc import Awaitable
 from typing import Callable
 
-from kmdr.core import LISTERS, BookInfo, Credential, Lister, VolInfo
+from kmdr.core import LISTERS, Credential, Lister
+from kmdr.kmoe.models import BookInfo, VolInfo
 
 
 @LISTERS.register()

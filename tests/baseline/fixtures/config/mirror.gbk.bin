@@ -1,0 +1,10 @@
+{
+  "option": {
+    "dest": "C:/离线下载/样本书",
+    "retry": 2
+  },
+  "cookie": {
+    "test-token": "fake-only"
+  },
+  "base_url": "https://mock.kmdr.invalid"
+}

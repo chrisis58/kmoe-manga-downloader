@@ -8,7 +8,8 @@ from rich.prompt import Confirm
 from kmdr.core.bases import Downloader
 from kmdr.core.console import emit, exception, in_toolcall_mode, info, is_interactive, log
 from kmdr.core.constants import BookFormat
-from kmdr.core.structure import BookInfo, Credential, VolInfo
+from kmdr.core.structure import Credential
+from kmdr.kmoe.models import BookInfo, VolInfo
 
 from .download_utils import format_filename, readable_safe_filename
 from .misc import DownloadTracker, construct_callback

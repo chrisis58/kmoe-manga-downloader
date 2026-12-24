@@ -1,6 +1,6 @@
 import re
 
-from kmdr.core import BookInfo
+from kmdr.kmoe.models import BookInfo
 
 
 def extract_search_results(html: str) -> tuple[list[BookInfo], int]:
@@ -44,9 +44,7 @@ def extract_search_results(html: str) -> tuple[list[BookInfo], int]:
         status_text = f"{match.group(10)} {match.group(11)}".strip()
 
         # 提取标签：参数值为空 → 展示该 tag
-        tags = tuple(
-            _TAG_NAMES[i] for i in range(4) if match.group(i + 3) == ""
-        )
+        tags = tuple(_TAG_NAMES[i] for i in range(4) if match.group(i + 3) == "")
 
         # 适应不同类型的 ID (比如纯数字或包含字符)
         id_match = re.search(r"/c/([a-zA-Z0-9]+)\.htm", book_url)

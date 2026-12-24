@@ -1,9 +1,10 @@
 from functools import partial
 from typing import Callable, Optional
 
-from kmdr.core import DOWNLOADER, BookInfo, VolInfo
+from kmdr.core import DOWNLOADER
 from kmdr.core.constants import API_ROUTE
 from kmdr.core.structure import Credential
+from kmdr.kmoe.models import BookInfo, VolInfo
 
 from .base import BaseDownloader
 from .download_utils import (

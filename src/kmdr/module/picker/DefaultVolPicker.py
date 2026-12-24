@@ -1,9 +1,10 @@
 from rich.prompt import Prompt
 from rich.table import Table
 
-from kmdr.core import PICKERS, Picker, VolInfo
+from kmdr.core import PICKERS, Picker
 from kmdr.core.console import info, is_interactive
 from kmdr.core.error import NotInteractableError
+from kmdr.kmoe.models import VolInfo
 
 from .utils import resolve_volume
 

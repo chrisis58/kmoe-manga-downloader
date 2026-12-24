@@ -6,10 +6,11 @@ from aiohttp import ClientSession as Session
 from bs4 import BeautifulSoup
 from yarl import URL
 
-from kmdr.core import BookInfo, Credential, VolInfo, VolumeType
+from kmdr.core import Credential
 from kmdr.core.console import debug, info
 from kmdr.core.error import ContentBlockedError, HtmlResolveError
 from kmdr.core.utils import async_retry, extract_cookies
+from kmdr.kmoe.models import BookInfo, VolInfo, VolumeType
 
 
 @async_retry()

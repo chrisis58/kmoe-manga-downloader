@@ -1,6 +1,7 @@
 from typing import Optional
 
-from kmdr.core import PICKERS, Picker, VolInfo, VolumeType
+from kmdr.core import PICKERS, Picker
+from kmdr.kmoe.models import VolInfo, VolumeType
 
 from .utils import resolve_volume
 

@@ -4,6 +4,8 @@ from typing import Callable
 
 from aiohttp import ClientSession
 
+from kmdr.kmoe.models import BookInfo, VolInfo
+
 from .console import info
 from .context import (
     ConfigContext,
@@ -14,7 +16,7 @@ from .context import (
 from .error import LoginError
 from .protocol import AsyncCtxManager
 from .registry import Registry
-from .structure import BookInfo, Credential, VolInfo
+from .structure import Credential
 from .utils import async_retry
 
 

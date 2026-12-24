@@ -1,0 +1,30 @@
+{
+  "option": {
+    "dest": "C:/离线下载/样本书",
+    "retry": 2
+  },
+  "cookie": {
+    "test-token": "fake-only"
+  },
+  "base_url": "https://mock.kmdr.invalid",
+  "username": "fixture-user",
+  "cred_pool": [
+    {
+      "username": "fixture-user",
+      "cookies": {
+        "test-token": "fake-only"
+      },
+      "level": 2,
+      "order": 2,
+      "status": "active",
+      "note": "测试备注",
+      "user_quota": {
+        "reset_day": 1,
+        "total": 20,
+        "used": 3,
+        "unsynced_usage": 1,
+        "update_at": 1735689600
+      }
+    }
+  ]
+}

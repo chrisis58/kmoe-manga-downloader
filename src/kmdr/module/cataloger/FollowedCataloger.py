@@ -1,12 +1,13 @@
 from collections.abc import Awaitable
 from typing import Callable
 
-from kmdr.core import BookInfo, Credential
+from kmdr.core import Credential
 from kmdr.core.bases import CATALOGERS, Cataloger
 from kmdr.core.console import info
 from kmdr.core.constants import API_ROUTE
 from kmdr.core.error import HtmlResolveError
 from kmdr.core.utils import async_retry
+from kmdr.kmoe.models import BookInfo
 
 
 @CATALOGERS.register(order=99)

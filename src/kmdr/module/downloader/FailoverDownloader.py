@@ -6,7 +6,8 @@ from kmdr.core.console import debug, info
 from kmdr.core.context import CredentialPoolContext
 from kmdr.core.error import LoginError, NoCandidateCredentialError, QuotaExceededError
 from kmdr.core.pool import PooledCredential
-from kmdr.core.structure import BookInfo, Credential, CredentialStatus, VolInfo
+from kmdr.core.structure import Credential, CredentialStatus
+from kmdr.kmoe.models import BookInfo, VolInfo
 
 from .base import BaseDownloader
 

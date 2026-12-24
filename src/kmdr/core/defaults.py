@@ -271,7 +271,7 @@ def combine_args(dest: argparse.Namespace) -> argparse.Namespace:
     return __combine_args(dest, option)
 
 
-base_url_var = ContextVar("base_url", default=Configurer().base_url)
+base_url_var: ContextVar[Optional[str]] = ContextVar("base_url", default=None)
 
 
 def post_init(args) -> None:

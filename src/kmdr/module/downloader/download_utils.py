@@ -6,7 +6,6 @@ import shutil
 from collections.abc import Awaitable
 from typing import Callable, Optional, Union
 
-import aiofiles
 import aiofiles.os as aio_os
 import aiohttp
 from aiohttp.client_exceptions import ClientPayloadError
@@ -16,6 +15,9 @@ from typing_extensions import deprecated
 from kmdr.core.console import debug, info, is_interactive, log
 from kmdr.core.error import QuotaExceededError, RangeNotSupportedError
 from kmdr.core.utils import async_retry, sanitize_headers
+from kmdr.engine._execution import ProgressReporter
+from kmdr.engine._progress import Phase
+from kmdr.engine._transfer import PartProgress, TransferProgress, write_response
 
 from .misc import STATUS, StateManager
 
@@ -48,10 +50,57 @@ def _get_head_request_semaphore() -> asyncio.Semaphore:
     return _HEAD_SEMAPHORE
 
 
+def _file_headers(headers: dict) -> dict:
+    """仅文件请求优先使用原始表示，避免改变调用方或共享会话。"""
+    result = {key: value for key, value in headers.items() if key.lower() != "accept-encoding"}
+    result["Accept-Encoding"] = "identity"
+    return result
+
+
+def _content_encoding(response: aiohttp.ClientResponse) -> str:
+    values = [value.lower() for key, value in response.headers.items() if key.lower() == "content-encoding"]
+    return ",".join(values) if values else "identity"
+
+
+def _stream_range(response: aiohttp.ClientResponse, offset: int, *, requested_range: bool) -> tuple[int, Optional[int], Optional[int]]:
+    """返回写入偏移、文件总量、响应体长度。后两者在范围总量未知时不同。"""
+    length = response.headers.get("Content-Length", response.headers.get("content-length"))
+    if length is not None and not re.fullmatch(r"[0-9]+", length):
+        raise ClientPayloadError("响应长度无效")
+    size = int(length) if length is not None else None
+    value = response.headers.get("Content-Range", response.headers.get("content-range"))
+    status = getattr(response, "status", None)
+    encoding = _content_encoding(response)
+    if encoding != "identity":
+        # 只接收能逐成员验证完整性的 gzip 整流。线长和编码偏移均不能用于解码文件。
+        if status == 200 and value is None and encoding == "gzip":
+            return 0, None, None
+        raise ClientPayloadError("无法确认编码响应的文件范围")
+    if not isinstance(status, int):
+        # 旧响应适配器可能只提供 raise_for_status；仅普通完整请求允许缺少状态。
+        if not isinstance(status, (str, bytes, float)) and not requested_range and offset == 0 and value is None:
+            return 0, size, size
+        raise ClientPayloadError("无法确认范围请求的响应状态")
+    if status == 200 and value is None:
+        # 服务器忽略 Range，正文是完整文件，必须覆盖而非追加。
+        return 0, size, size
+    match = CONTENT_RANGE_PATTERN.fullmatch(value or "")
+    if status != 206 or not requested_range or not offset or not match:
+        raise ClientPayloadError("未收到可信的单流响应范围")
+    start, end = int(match[1]), int(match[2])
+    total = None if match[3] == "*" else int(match[3])
+    if start != offset or end < start or (total is not None and end + 1 != total):
+        raise ClientPayloadError("续传范围与文件偏移或总量不符")
+    expected = end - start + 1
+    if size is not None and size != expected:
+        raise ClientPayloadError("续传范围与响应长度不符")
+    return start, total, expected
+
+
 async def download_file(
     session: aiohttp.ClientSession,
     semaphore: asyncio.Semaphore,
-    progress: Progress,
+    progress: Optional[Progress],
     url: Union[str, Callable[[], str], Callable[[], Awaitable[str]]],
     dest_path: str,
     filename: str,
@@ -63,6 +112,8 @@ async def download_file(
     resumable: bool = True,
     quota_deduct_callback: Optional[Callable[[bool], None]] = None,
     progress_callback: Optional[Callable[..., None]] = None,
+    *,
+    report: Optional[ProgressReporter] = None,
 ):
     """
     下载文件
@@ -91,17 +142,33 @@ async def download_file(
         await aio_os.makedirs(dest_path, exist_ok=True)
 
     if await aio_os.path.exists(file_path):
-        info(f"[yellow]{filename} 已经存在[/yellow]")
+        if progress is not None:
+            info(f"[yellow]{filename} 已经存在[/yellow]")
         quota_deduct_callback(False) if quota_deduct_callback else None
         if progress_callback:
             progress_callback(status="skipped")
         return
 
-    log("开始下载文件:", filename, "到路径:", dest_path)
+    if progress is not None:
+        log("开始下载文件:", filename, "到路径:", dest_path)
+    meter = TransferProgress(report)
+    meter.phase(Phase.WAITING)
 
     block_size = 8192
     attempts_left = retry_times + 1
     last_emit_size = 0
+
+    def advance(size: int) -> None:
+        nonlocal last_emit_size
+        meter.advance(size)
+        if progress is not None:
+            progress.update(task_id, advance=size)
+            if meter.total and meter.completed - last_emit_size > EMIT_SIZE_INTERVAL and not is_interactive():
+                percentage = round(meter.completed / meter.total * 100, 1)
+                if progress_callback:
+                    progress_callback(status="downloading", percentage=percentage)
+                log(filename, "下载进度:", percentage, "%")
+                last_emit_size = meter.completed
 
     if progress_callback:
         progress_callback(status="downloading")
@@ -111,20 +178,27 @@ async def download_file(
 
         resume_from = (await aio_os.stat(filename_downloading)).st_size if resumable and await aio_os.path.exists(filename_downloading) else 0
 
-        if resumable and resume_from > 0:
-            headers = headers.copy()
-            headers["Range"] = f"bytes={resume_from}-"
+        gzip_encoded = False
+        attempt_headers = _file_headers(headers)
+        if resume_from > 0:
+            attempt_headers["Range"] = f"bytes={resume_from}-"
 
         try:
             async with semaphore:
                 url = await fetch_url(url)  # 对 url 重新赋值，以对其结果进行缓存
-                async with session.get(url=url, headers=headers, cookies=cookies) as r:
+                async with session.get(url=url, headers=attempt_headers, cookies=cookies, auto_decompress=False) as r:
                     r.raise_for_status()
                     quota_deduct_callback(True) if quota_deduct_callback else None
 
-                    total_size_in_bytes = int(r.headers.get("content-length", 0)) + resume_from
+                    resume_from, total, expected = _stream_range(
+                        r, resume_from, requested_range=any(key.lower() == "range" for key in attempt_headers)
+                    )
+                    gzip_encoded = _content_encoding(r) == "gzip"
+                    meter.start(resume_from, total)
+                    last_emit_size = min(last_emit_size, resume_from)
+                    total_size_in_bytes = meter.total or 0
 
-                    if task_id is None:
+                    if progress is not None and task_id is None:
                         task_id = progress.add_task(
                             "download",
                             filename=filename,
@@ -132,7 +206,7 @@ async def download_file(
                             completed=resume_from,
                             status=STATUS.DOWNLOADING.value,
                         )
-                    else:
+                    elif progress is not None:
                         progress.update(
                             task_id,
                             total=total_size_in_bytes,
@@ -140,35 +214,17 @@ async def download_file(
                             status=STATUS.DOWNLOADING.value,
                         )
 
-                    mode = "ab" if resumable and resume_from > 0 else "wb"
-                    debug("下载文件:", filename, "使用模式:", mode, "，起始位置:", resume_from)
-                    async with aiofiles.open(filename_downloading, mode) as f:
-                        async for chunk in r.content.iter_chunked(block_size):
-                            if chunk:
-                                await f.write(chunk)
-                                progress.update(task_id, advance=len(chunk))
-                                if not is_interactive() and total_size_in_bytes > 0:
-                                    # 获取当前进度条状态作为实际已下载字节数
-                                    # NOTE: rich.progress.Progress.tasks 返回 list[Task]，TaskID 作为索引使用。
-                                    # 若有 task 被 remove_task() 删除，list 长度减少可能导致 IndexError。
-                                    # 但当前下载函数的生命周期内不会 remove task，故安全。
-                                    task = progress.tasks[task_id] if task_id is not None else None
-                                    completed = task.completed if task else 0
-                                    if completed - last_emit_size > EMIT_SIZE_INTERVAL:
-                                        if progress_callback:
-                                            progress_callback(
-                                                status="downloading",
-                                                percentage=round(completed / total_size_in_bytes * 100, 1),
-                                            )
-                                        log(filename, "下载进度:", round(completed / total_size_in_bytes * 100, 1), "%")
-                                        last_emit_size = completed
+                    await write_response(
+                        r.content, filename_downloading, resume_from, block_size, advance, expected=expected, gzip_encoded=gzip_encoded
+                    )
 
+            meter.phase(Phase.PUBLISHING)
             await aio_os.rename(filename_downloading, file_path)
             break
 
         except (asyncio.CancelledError, KeyboardInterrupt):
             # 如果任务被取消，更新状态为已取消
-            if task_id is not None:
+            if progress is not None and task_id is not None:
                 progress.update(task_id, status=STATUS.CANCELLED.value)
             raise
 
@@ -178,9 +234,12 @@ async def download_file(
 
         except Exception as e:
             if attempts_left > 0:
-                log("正在重试... 剩余重试次数:", attempts_left)
-                debug("下载出错:", e, "，正在重试... 剩余重试次数:", attempts_left)
-                if task_id is not None:
+                if not resumable or gzip_encoded:
+                    meter.completed = 0
+                meter.phase(Phase.RETRYING)
+                if progress is not None:
+                    log("正在重试... 剩余重试次数:", attempts_left)
+                if progress is not None and task_id is not None:
                     progress.update(task_id, status=STATUS.RETRYING.value)
                 if isinstance(e, ClientPayloadError):
                     new_block_size = max(int(block_size * BLOCK_SIZE_REDUCTION_FACTOR), MIN_BLOCK_SIZE)
@@ -188,28 +247,26 @@ async def download_file(
                         block_size = new_block_size
                 await asyncio.sleep(3)
             else:
-                if task_id is not None:
+                if progress is not None and task_id is not None:
                     progress.update(task_id, status=STATUS.FAILED.value)
                 if progress_callback:
                     progress_callback(status="failed")
                 raise e
 
-        finally:
-            if await aio_os.path.exists(file_path):
-                if task_id is not None:
-                    progress.update(task_id, status=STATUS.COMPLETED.value)
-
-                if progress_callback:
-                    progress_callback(status="completed")
-
-                if callback:
-                    _run_callback(callback)
+    else:
+        return
+    if progress is not None and task_id is not None:
+        progress.update(task_id, status=STATUS.COMPLETED.value)
+    if progress_callback:
+        progress_callback(status="completed")
+    if callback:
+        _run_callback(callback)
 
 
 async def download_file_multipart(
     session: aiohttp.ClientSession,
     semaphore: asyncio.Semaphore,
-    progress: Progress,
+    progress: Optional[Progress],
     url: Union[str, Callable[[], str], Callable[[], Awaitable[str]]],
     dest_path: str,
     filename: str,
@@ -220,6 +277,8 @@ async def download_file_multipart(
     callback: Optional[Callable] = None,
     quota_deduct_callback: Optional[Callable[[bool], None]] = None,
     progress_callback: Optional[Callable[..., None]] = None,
+    *,
+    report: Optional[ProgressReporter] = None,
 ):
     """
     下载文件
@@ -248,12 +307,16 @@ async def download_file_multipart(
 
     if await aio_os.path.exists(file_path):
         quota_deduct_callback(False) if quota_deduct_callback else None
-        info(f"[blue]{filename} 已经存在[/blue]")
+        if progress is not None:
+            info(f"[blue]{filename} 已经存在[/blue]")
         if progress_callback:
             progress_callback(status="skipped")
         return
 
-    log("开始下载文件:", filename)
+    if progress is not None:
+        log("开始下载文件:", filename)
+    if report is not None:
+        report(Phase.WAITING.value, 0, None)
     if progress_callback:
         progress_callback(status="downloading")
 
@@ -262,6 +325,7 @@ async def download_file_multipart(
     task_id = None
 
     state_manager: Optional[StateManager] = None
+    published = False
     try:
         async with _get_head_request_semaphore():
             # 获取文件信息，请求以获取文件大小
@@ -280,21 +344,18 @@ async def download_file_multipart(
 
         tasks = []
 
-        resumed_size = 0
+        meter = PartProgress(report, total_size)
         for i in range(num_chunks):
             part_path = os.path.join(dest_path, f"{filename}.mp.{i + 1:03d}.downloading")
             part_paths.append(part_path)
             if await aio_os.path.exists(part_path):
-                resumed_size += (await aio_os.stat(part_path)).st_size
+                start = i * chunk_size
+                meter.align(start, (await aio_os.stat(part_path)).st_size, min(chunk_size, total_size - start))
 
-        task_id = progress.add_task(
-            "download",
-            filename=filename,
-            status=STATUS.WAITING.value,
-            total=total_size,
-            completed=resumed_size,
-        )
-        state_manager = StateManager(progress=progress, task_id=task_id, progress_callback=progress_callback)
+        meter.phase(Phase.DOWNLOADING)
+        if progress is not None:
+            task_id = progress.add_task("download", filename=filename, status=STATUS.WAITING.value, total=total_size, completed=meter.completed)
+            state_manager = StateManager(progress=progress, task_id=task_id, progress_callback=progress_callback)
 
         for i, start in enumerate(range(0, total_size, chunk_size)):
             end = min(start + chunk_size - 1, total_size - 1)
@@ -308,27 +369,42 @@ async def download_file_multipart(
                 end=end,
                 part_path=part_paths[i],
                 state_manager=state_manager,
+                meter=meter,
                 cookies=cookies,
                 headers=headers,
                 retry_times=retry_times,
             )
             tasks.append(task)
 
-        await asyncio.gather(*tasks)
+        workers = [asyncio.create_task(task) for task in tasks]
+        try:
+            await asyncio.gather(*workers)
+        except (RangeNotSupportedError, asyncio.CancelledError):
+            # gather 可能在首个工作者取消时就返回；回退或向上传递取消前等待所有文件关闭。
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
 
         assert len(part_paths) == len(part_expected_sizes)
         results = await asyncio.gather(*[asyncio.to_thread(_sync_validate_part, part_paths[i], part_expected_sizes[i]) for i in range(num_chunks)])
         if all(results):
-            await state_manager.request_status_update(part_id=StateManager.PARENT_ID, status=STATUS.MERGING)
+            meter.phase(Phase.MERGING)
+            if state_manager is not None:
+                await state_manager.request_status_update(part_id=StateManager.PARENT_ID, status=STATUS.MERGING)
             await asyncio.to_thread(_sync_merge_parts, part_paths, filename_downloading)
+            meter.phase(Phase.PUBLISHING)
             await aio_os.rename(filename_downloading, file_path)
-        else:
+            published = True
+        elif state_manager is not None:
             # 如果有任何一个分片校验失败，则视为下载失败
             await state_manager.request_status_update(part_id=StateManager.PARENT_ID, status=STATUS.FAILED)
 
     except RangeNotSupportedError:
         # 尝试清理临时文件
         state_manager = None
+        if report is not None:
+            report(Phase.FALLBACK.value, 0, None)
         cleanup_tasks = []
         for part_path in part_paths:
             if await aio_os.path.exists(part_path):
@@ -349,19 +425,19 @@ async def download_file_multipart(
             filename=filename,
             retry_times=retry_times,
             headers=headers,
-            callback=None,  # 由外层统一执行，避免降级为普通下载时重复回调
+            callback=callback,  # 回退后仅由实际发布文件的单流执行回调
             task_id=task_id,
             resumable=False,
             progress_callback=progress_callback,
+            report=report,
         )
 
     finally:
-        if await aio_os.path.exists(file_path):
+        if published:
             if task_id is not None and state_manager is not None:
                 await state_manager.request_status_update(part_id=StateManager.PARENT_ID, status=STATUS.COMPLETED)
-                if progress_callback:
-                    # 故障转移时，state_manager 会被置为 None，避免了重复调用
-                    progress_callback(status="completed")
+            if progress_callback:
+                progress_callback(status="completed")
 
             cleanup_tasks = [aio_os.remove(p) for p in part_paths if await aio_os.path.exists(p)]
             if cleanup_tasks:
@@ -403,14 +479,16 @@ async def _fetch_content_length(
     if headers is None:
         headers = {}
 
-    probe_headers = headers.copy()
+    probe_headers = _file_headers(headers)
     probe_headers["Range"] = "bytes=0-0"
 
-    async with session.get(url, cookies=cookies, headers=probe_headers, allow_redirects=True) as response:
+    async with session.get(url, cookies=cookies, headers=probe_headers, allow_redirects=True, auto_decompress=False) as response:
         # 普通下载链接可能不支持 HEAD 请求，尝试使用 GET 请求获取文件大小
         # see: https://github.com/chrisis58/kmoe-manga-downloader/issues/25
         response.raise_for_status()
         quota_deduct_callback(True) if quota_deduct_callback else None
+        if _content_encoding(response) != "identity":
+            raise RangeNotSupportedError("编码响应不支持按文件偏移探测。")
 
         debug("请求响应状态码:", response.status)
         debug("请求头:", sanitize_headers(response.request_info.headers))
@@ -442,15 +520,27 @@ async def _download_part(
     start: int,
     end: int,
     part_path: str,
-    state_manager: StateManager,
+    state_manager: Optional[StateManager],
     cookies: Optional[dict] = None,
     headers: Optional[dict] = None,
     retry_times: int = 3,
+    meter: Optional[PartProgress] = None,
 ):
     if headers is None:
         headers = {}
 
-    local_headers = headers.copy()
+    local_headers = _file_headers(headers)
+    capacity = end - start + 1
+
+    def advance(size: int) -> None:
+        nonlocal resume_from
+        resume_from += size
+        if meter is not None:
+            meter.align(start, resume_from, capacity)
+            meter.phase(Phase.DOWNLOADING)
+        if state_manager is not None:
+            state_manager.advance(size)
+
     block_size = 8192
     attempts_left = retry_times + 1
 
@@ -459,6 +549,8 @@ async def _download_part(
 
         try:
             resume_from = (await aio_os.path.getsize(part_path)) if await aio_os.path.exists(part_path) else 0
+            if meter is not None:
+                meter.align(start, resume_from, capacity)
 
             if resume_from >= (end - start + 1):
                 return
@@ -468,17 +560,16 @@ async def _download_part(
 
             async with semaphore:
                 debug("开始下载分片:", os.path.basename(part_path), "范围:", current_start, "-", end)
-                async with session.get(url, cookies=cookies, headers=local_headers) as response:
+                async with session.get(url, cookies=cookies, headers=local_headers, auto_decompress=False) as response:
                     response.raise_for_status()
-                    await state_manager.request_status_update(part_id=start, status=STATUS.DOWNLOADING)
-
-                    async with aiofiles.open(part_path, "ab") as f:
-                        async for chunk in response.content.iter_chunked(block_size):
-                            if chunk:
-                                await f.write(chunk)
-                                state_manager.advance(len(chunk))
-                await state_manager.pop_part(part_id=start)
-                log("分片", os.path.basename(part_path), "下载完成。")
+                    if _content_encoding(response) != "identity":
+                        raise RangeNotSupportedError("编码响应不支持按文件偏移写入分片。")
+                    if state_manager is not None:
+                        await state_manager.request_status_update(part_id=start, status=STATUS.DOWNLOADING)
+                    await write_response(response.content, part_path, resume_from, block_size, advance)
+                if state_manager is not None:
+                    await state_manager.pop_part(part_id=start)
+                    log("分片", os.path.basename(part_path), "下载完成。")
             return
 
         except (RangeNotSupportedError, QuotaExceededError):
@@ -486,15 +577,18 @@ async def _download_part(
 
         except asyncio.CancelledError:
             # 如果任务被取消，更新状态为已取消
-            await state_manager.request_status_update(part_id=start, status=STATUS.CANCELLED)
+            if state_manager is not None:
+                await state_manager.request_status_update(part_id=start, status=STATUS.CANCELLED)
             raise
 
         except Exception as e:
             if attempts_left > 0:
-                debug("分片", os.path.basename(part_path), "下载出错:", e, "，正在重试... 剩余重试次数:", attempts_left)
-                await state_manager.request_status_update(part_id=start, status=STATUS.WAITING)
+                if meter is not None:
+                    meter.phase(Phase.RETRYING)
+                if state_manager is not None:
+                    await state_manager.request_status_update(part_id=start, status=STATUS.WAITING)
                 await asyncio.sleep(3)
-            else:
+            elif state_manager is not None:
                 # console.print(f"[red]分片 {os.path.basename(part_path)} 下载失败: {e}[/red]")
                 debug("分片", os.path.basename(part_path), "下载失败:", e)
                 await state_manager.request_status_update(part_id=start, status=STATUS.PARTIALLY_FAILED)

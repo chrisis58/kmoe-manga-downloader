@@ -6,10 +6,11 @@ from typing import Callable
 from rich.prompt import IntPrompt
 from rich.table import Table
 
-from kmdr.core import LISTERS, BookInfo, Credential, Lister, VolInfo
+from kmdr.core import LISTERS, Credential, Lister
 from kmdr.core.bases import CATALOGERS
 from kmdr.core.console import info, is_interactive
 from kmdr.core.error import EmptyResultError, NotInteractableError
+from kmdr.kmoe.models import BookInfo, VolInfo
 
 
 @LISTERS.register(order=99)

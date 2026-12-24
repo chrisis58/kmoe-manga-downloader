@@ -6,7 +6,7 @@ from typing import Callable, Optional
 from rich.progress import Progress, TaskID
 
 from kmdr.core.console import debug, emit_progress, in_toolcall_mode
-from kmdr.core.structure import BookInfo, VolInfo
+from kmdr.kmoe.models import BookInfo, VolInfo
 
 
 class DownloadTracker:
