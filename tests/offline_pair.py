@@ -3,6 +3,7 @@
 import ctypes
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -117,6 +118,8 @@ class _Peer:
             actual = self.messages.get(timeout=_remaining(deadline))
         except queue.Empty:
             raise PairError(f"角色 {self.role} 未按时回报 {expected}") from None
+        if actual and re.fullmatch(r"failed-[A-Za-z]{1,40}-[0-9]{1,5}", actual):
+            raise PairError(f"角色 {self.role} 在 {expected} 前失败：{actual}")
         if actual != expected:
             raise PairError(f"角色 {self.role} 未按协议回报 {expected}")
 

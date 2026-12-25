@@ -22,6 +22,15 @@ def test_invalid_protocol_frames_fail_closed(line):
         pair._frame(BytesIO(line))
 
 
+@pytest.mark.parametrize("message", ["failed-OutsideSandbox-85", "failed-ValueError-99-private-details"])
+def test_worker_failure_diagnostic_only_accepts_type_and_line(message):
+    peer = pair._Peer("a")
+    peer.messages.put_nowait(message)
+    with pytest.raises(pair.PairError) as failed:
+        peer.expect("ready-a", time.monotonic() + 10)
+    assert (message in str(failed.value)) is (message == "failed-OutsideSandbox-85")
+
+
 def test_malformed_final_message_is_not_clean_eof():
     process = SimpleNamespace(stdout=BytesIO(b"malformed"))
     peer = pair._Peer("a")

@@ -53,7 +53,7 @@ def _blocked_path(value, writable, local_roots, read_roots):
     if (
         path.drive.startswith("\\\\")
         or (path.drive and not path.is_absolute())
-        or (reserved(path) if reserved is not None else path.is_reserved())
+        or (os.name == "nt" and (reserved(path) if reserved is not None else path.is_reserved()))
         or any(":" in part or part.endswith((" ", ".")) for part in path.parts if part not in {path.anchor, ".."})
     ):
         return True  # 不接受设备、UNC、扩展前缀、ADS 或 Win32 尾点/空格别名。
@@ -280,4 +280,16 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException as exc:
+        # 标准错误在私有目录中随角色回收。管道只发送类型和本引导内的行号，不带异常文本或路径。
+        tb = exc.__traceback__
+        line = 0
+        while tb is not None:
+            if tb.tb_frame.f_globals is globals():
+                line = tb.tb_lineno
+            tb = tb.tb_next
+        name = re.sub("[^A-Za-z]", "", type(exc).__name__)[:40]
+        sys.stdout.buffer.write(f"failed-{name}-{line}\n".encode("ascii"))
+        raise
