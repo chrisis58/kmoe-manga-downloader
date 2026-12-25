@@ -21,7 +21,8 @@ from ..errors import BusinessError
 from ..views import Notice
 from .request import FileRequest
 
-_RANGE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.IGNORECASE)
+_RANGE = re.compile(r"bytes +([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20}|\*)", re.IGNORECASE)
+_Feedback = Callable[[str, int], None]
 
 
 class RangeNotSupportedError(Exception):
@@ -29,10 +30,20 @@ class RangeNotSupportedError(Exception):
 
 
 class TransferProgress:
-    def __init__(self, report: Optional[ProgressReporter]):
+    def __init__(self, report: Optional[ProgressReporter], feedback: Optional[_Feedback] = None):
         self.report = report
+        self._feedback = feedback
         self.completed = 0
         self.total: Optional[int] = None
+
+    def feedback(self, event: str, value: int) -> None:
+        if self._feedback is not None:
+            self._feedback(event, value)
+
+    def retry(self, remaining: int) -> None:
+        # 剩余次数包含即将开始的这一次；初次请求和预算耗尽均不计为重试。
+        self.feedback("retry", remaining)
+        self.phase(Phase.RETRYING)
 
     def phase(self, phase: Phase) -> None:
         if self.report is not None:
@@ -51,8 +62,8 @@ class TransferProgress:
 class PartProgress(TransferProgress):
     """按分片起点替换有效长度，重试时重新对齐磁盘，不重复累加。"""
 
-    def __init__(self, report: Optional[ProgressReporter], total: int):
-        super().__init__(report)
+    def __init__(self, report: Optional[ProgressReporter], total: int, feedback: Optional[_Feedback] = None):
+        super().__init__(report, feedback)
         self.total = total
         self.offsets: dict[int, int] = {}
 
@@ -214,7 +225,7 @@ async def _stream(request: FileRequest, path: str, meter: TransferProgress, resu
                 block_size = max(int(block_size * 0.75), 2048)
         if not resumable or gzip_encoded:
             meter.completed = 0
-        meter.phase(Phase.RETRYING)
+        meter.retry(retries - attempt)
         await asyncio.sleep(3)
 
 
@@ -257,6 +268,26 @@ class _Part:
     path: str
     start: int
     size: int
+    number: int
+
+
+def _check_part_range(response, start: int, end: int, total: int) -> None:
+    # 等长正文也可能是另一片。必须在追加到旧断点前验证实际范围。
+    ranges = [value for key, value in response.headers.items() if key.lower() == "content-range"]
+    match = _RANGE.fullmatch(ranges[0]) if len(ranges) == 1 else None
+    if not match or (int(match[1]), int(match[2])) != (start, end):
+        raise ClientPayloadError("分片响应范围与请求不符")
+    if match[3] != "*" and int(match[3]) != total:
+        raise ClientPayloadError("分片响应总长与探测不符")
+
+
+def _recover_part(part: _Part, initial: int) -> int:
+    # 中途断流保留可续传的短片；失败时恰好写满的文件不能在重试或重启时冒充已完成断点。
+    length = _length(part.path)
+    if length == part.size:
+        os.truncate(part.path, initial)
+        return initial
+    return length
 
 
 async def _part(request: FileRequest, part: _Part, meter: PartProgress, retries: int) -> None:
@@ -271,17 +302,30 @@ async def _part(request: FileRequest, part: _Part, meter: PartProgress, retries:
         meter.align(part.start, offset, part.size)
         if offset >= part.size:
             return  # 超长的旧断点留待统一校验报错，不能擅自截短或误合并。
+        initial = offset
+        writing = False
         try:
-            span = f"bytes={part.start + offset}-{part.start + part.size - 1}"
-            async with request.open(span) as response:
+            start, end = part.start + offset, part.start + part.size - 1
+            async with request.open(f"bytes={start}-{end}") as response:
                 if response.status != 206 or _encoding(response) != "identity":
                     raise RangeNotSupportedError
+                _check_part_range(response, start, end, meter.total)
+                writing = True
                 await write_response(response.content, part.path, offset, 8192, advance, expected=part.size - offset)
-            return
         except (ClientError, asyncio.TimeoutError, OSError):
+            # 主动取消不代表数据损坏，仍按原规则保留阻塞写入已经完成的断点。
+            if writing:
+                restored = await _file_io(asyncio.to_thread(_recover_part, part, initial))
+                if restored != offset:
+                    meter.align(part.start, restored, part.size)
+                    meter.phase(Phase.DOWNLOADING)
             if attempt == retries:
                 break
-        meter.phase(Phase.RETRYING)
+        else:
+            # 本次成功写满并关闭文件才算完成；不把已有完整断点算作新下载的分片。
+            meter.feedback("part", part.number)
+            return
+        meter.retry(retries - attempt)
         await asyncio.sleep(3)
     raise BusinessError(51, diagnostic="PART_REQUEST_FAILED")
 
@@ -337,12 +381,13 @@ async def download_file(
     resumable: bool = True,
     callback: Optional[Callable[[], None]] = None,
     report: Optional[ProgressReporter] = None,
+    feedback: Optional[_Feedback] = None,
 ) -> Optional[tuple[Notice, ...]]:
     """返回本次发布警告，None 表示跳过。回退仍由同一出口发布和回调。"""
     if await asyncio.to_thread(os.path.exists, target):
         return None
     await _file_io(asyncio.to_thread(os.makedirs, os.path.dirname(target) or ".", exist_ok=True))
-    meter = TransferProgress(report)
+    meter = TransferProgress(report, feedback)
     meter.phase(Phase.WAITING)
     parts = ()
     if multipart:
@@ -350,13 +395,14 @@ async def download_file(
             total = await _probe(request)
             size = determine_chunk_size(file_size=total)
             parts = tuple(
-                _Part(f"{target}.mp.{i:03d}.downloading", start, min(size, total - start)) for i, start in enumerate(range(0, total, size), 1)
+                _Part(f"{target}.mp.{i:03d}.downloading", start, min(size, total - start), i) for i, start in enumerate(range(0, total, size), 1)
             )
-            meter = PartProgress(report, total)
+            meter = PartProgress(report, total, feedback)
             await _parts(request, parts, meter, retry_times)
         except RangeNotSupportedError:
             # 不清理仍可续传的分片，直到本次单流真正发布成功。
-            meter = TransferProgress(report)
+            meter = TransferProgress(report, feedback)
+            meter.feedback("fallback", 0)
             meter.phase(Phase.FALLBACK)
             meter.phase(Phase.WAITING)
             resumable = multipart = False

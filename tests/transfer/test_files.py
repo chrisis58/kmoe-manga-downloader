@@ -65,7 +65,12 @@ def test_matching_parts_merge_in_order_without_touching_legacy_files(target, tmp
     ]
     originals = {path: path.read_bytes() for path in preserved}
     monkeypatch.setattr(transfer, "determine_chunk_size", lambda file_size: 4)
-    site = MockSite({(URL, "bytes=0-0"): response(**{"Content-Range": "bytes 0-0/8"}), (URL, "bytes=6-7"): response(b"gh")})
+    site = MockSite(
+        {
+            (URL, "bytes=0-0"): response(**{"Content-Range": "bytes 0-0/8"}),
+            (URL, "bytes=6-7"): response(b"gh", **{"Content-Range": "bytes 6-7/8"}),
+        }
+    )
     download(site, target, multipart=True)
     assert [options["headers"]["Range"] for _, options in site.requests] == ["bytes=0-0", "bytes=6-7"]
     assert target.read_bytes() == b"abcdefgh"

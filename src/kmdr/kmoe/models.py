@@ -4,6 +4,16 @@ from dataclasses import dataclass
 from enum import Enum
 
 
+class IncompleteRows(tuple):
+    """关注或卷列表的非致命解析降级标记，仍可按原元组接口读取。
+
+    关注列表表示有记录被跳过，卷列表表示有页数解析失败。只标记本次结果，
+    不附加原始坏行，也不改变保留下来的书卷对象。
+    """
+
+    __slots__ = ()
+
+
 class VolumeType(Enum):
     VOLUME = "單行本"
     EXTRA = "番外篇"

@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-async def run_role(role, shared_target, private_target, receive, report):
+async def run_role(role, shared_target, private_target, receive, report, *, crash=False):
     """同一对解释器交换持有者，第二轮复用第一轮已经保存的共享配置。"""
     if role not in ("a", "b") or shared_target.anchor or not private_target.is_absolute():
         raise ValueError("离线角色或目标类型无效")
@@ -18,6 +18,7 @@ async def run_role(role, shared_target, private_target, receive, report):
 
     from kmdr import engine as api
     from kmdr.engine._runtime import exclusive as _exclusive
+    from tests.offline_pair import CRASH_EXIT
 
     # 竞争期间只查元数据，不能为核对内容自行打开共享文件。外层守卫保持生效。
     accesses = []
@@ -59,6 +60,10 @@ async def run_role(role, shared_target, private_target, receive, report):
         with patch.object(_exclusive, "_config_path", return_value=shared_target):
             async with api.KmdrEngine():
                 report("held")
+                if crash:
+                    await expect("crash")
+                    # 不执行 __aexit__、finally 或解释器清理，独占权只能由系统回收。
+                    os._exit(CRASH_EXIT)
                 await expect("release")
         report("released")
 
@@ -92,6 +97,7 @@ async def run_role(role, shared_target, private_target, receive, report):
         await contend()
     else:
         await contend()
-        await hold()
+        if not crash:
+            await hold()
     await expect("stop")
     report("stopped")

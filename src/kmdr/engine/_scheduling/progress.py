@@ -12,7 +12,7 @@ from typing import Optional
 from kmdr.kmoe.models import VolInfo
 
 from ..errors import BusinessError
-from ..views import BatchResult, BatchSnapshot, BatchState, BatchSummary, VolumeResult, VolumeState, VolumeTaskSnapshot
+from ..views import _MAX_PARTS, BatchResult, BatchSnapshot, BatchState, BatchSummary, Notice, VolumeResult, VolumeState, VolumeTaskSnapshot
 from .execution import ProgressReporter
 
 
@@ -91,6 +91,23 @@ class BatchProgress:
 
         return report
 
+    def feedback(self, task_id: str, kind: str, value: int) -> None:
+        """保留合并后仍可读取的事实，不记录事件队列或上游文本。"""
+        task = self._tasks[task_id]
+        if task.result is not None or type(kind) is not str or type(value) is not int:
+            return
+        if kind == "part" and 1 <= value <= _MAX_PARTS and value not in task.completed_parts:
+            self._update(replace(task, completed_parts=(*task.completed_parts, value)))
+        elif kind == "retry" and value >= 0:
+            self._update(replace(task, retry_count=task.retry_count + 1, retries_left=value))
+        elif kind == "fallback" and value == 0 and not task.fell_back:
+            self._update(replace(task, fell_back=True))
+
+    def warn(self, task_id: str, notice: Notice) -> None:
+        task = self._tasks[task_id]
+        if task.result is None and type(notice) is Notice and notice not in task.notices:
+            self._update(replace(task, notices=(*task.notices, notice)))
+
     def settle(self, result: VolumeResult) -> None:
         if result.task_id is None or result.state in (VolumeState.QUEUED, VolumeState.RUNNING):
             raise ValueError("需要带任务标识的卷终态")
@@ -98,6 +115,10 @@ class BatchProgress:
         if task.volume != result.volume:
             raise ValueError("卷与任务不匹配")
         if task.result is None:
+            # 取消和失败也保留执行期警告，不能让告警覆盖卷终态或首因。
+            warnings = tuple(dict.fromkeys((*result.warnings, *task.notices)))
+            if result.filename != task.filename or warnings != result.warnings:
+                result = replace(result, filename=task.filename, warnings=warnings)
             if result.state is VolumeState.FAILED and self._first_failure is None:
                 self._first_failure = result.error
             self._update(replace(task, result=result, state=result.state, phase=result.state.value))

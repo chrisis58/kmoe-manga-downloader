@@ -8,6 +8,7 @@ import pytest
 from aiohttp import ClientResponse, ClientSession, DummyCookieJar, TCPConnector, web
 
 from examples.kmoe_offline import local_site
+from kmdr.kmoe._account import parse_account
 from kmdr.kmoe.client import KmoeClient
 from kmdr.kmoe.errors import CommunicationError, ResponseParseError, SiteRejected
 
@@ -18,6 +19,14 @@ PROFILE = """
 <div id="div_user_nor">Lv2 每月額度 : 100 M 本月已用免費額度 : 10 M</div>
 <div id="div_user_vip">VIP 額度 : 每月 5 日 VIP 每月額度 : 60 M 本月已經用VIP額度 : 2 M</div>
 """
+
+
+def test_profile_only_reports_missing_applicable_quota():
+    ordinary = '<div id="div_user_nor">Lv2 每月額度 : 100 M 本月已用免費額度 : 10 M</div>'
+    plain = parse_account(ordinary, {})
+    assert not plain.is_vip and plain.vip is None and plain.diagnostic is None
+    assert parse_account(ordinary.replace("10 M", "未知"), {}).diagnostic == "PROFILE_QUOTA_INCOMPLETE"
+    assert parse_account(PROFILE.replace("100 M", "未知").replace("60 M", "未知"), {}).diagnostic == "PROFILE_USER_TOTAL_MISSING"
 
 
 def test_profile_and_two_sources_keep_intended_account():
@@ -63,6 +72,7 @@ def test_profile_and_two_sources_keep_intended_account():
             assert (a.ordinary.reset_day, a.ordinary.total, a.ordinary.used) == (1, 100, 10)
             assert (a.vip.reset_day, a.vip.total, a.vip.used) == (5, 60, 2)
             assert b.is_vip and b.vip is None and b.ordinary == a.ordinary
+            assert a.diagnostic is None and b.diagnostic == "PROFILE_QUOTA_INCOMPLETE"
             assert a.cookies == {"fixture": "a-updated", "other": "kept"} and a_cookie["fixture"] == "a"
             with pytest.raises(SiteRejected) as expired:
                 await client.account(cookies={"fixture": "expired"})

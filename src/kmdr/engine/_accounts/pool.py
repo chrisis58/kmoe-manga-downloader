@@ -3,8 +3,8 @@
 import asyncio
 import time
 from calendar import monthrange
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Optional
@@ -105,10 +105,11 @@ class CredentialPool:
         return tuple(ref for ref in members if _needs_refresh(self._accounts.snapshot(ref), now))
 
     def summary(
-        self, members: tuple[AccountRef, ...], *, failed: frozenset[AccountRef] = frozenset(), warnings: tuple[Notice, ...] = ()
+        self, members: tuple[AccountRef, ...], *, by_account: Optional[dict[AccountRef, tuple[Notice, ...]]] = None, warnings: tuple[Notice, ...] = ()
     ) -> AccountListResult:
         self._check_open()
-        views = tuple(self._accounts.view(ref, warnings=(Notice.REFRESH_FAILED,) if ref in failed else ()) for ref in members)
+        notices = by_account or {}
+        views = tuple(self._accounts.view(ref, warnings=notices.get(ref, ())) for ref in members)
         active = [view.available_mb for view in views if view.status == CredentialStatus.ACTIVE.value]
         total = None if None in active else sum(active, 0.0)
         return AccountListResult(views, total, warnings)
@@ -140,9 +141,20 @@ class CredentialPool:
         slots = asyncio.Semaphore(request.num_workers)
         abort_batch = asyncio.Event()
 
+        by_account: dict[AccountRef, tuple[Notice, ...]] = {}
+
         async def refresh_member(ref: AccountRef) -> tuple[Notice, ...]:
             async with slots:
-                return await self._accounts.refresh_member(ref, gateway, needed=needed, abort_batch=abort_batch, preferred=preferred, rebound=rebound)
+                notices = await self._accounts.refresh_member(
+                    ref, gateway, needed=needed, abort_batch=abort_batch, preferred=preferred, rebound=rebound
+                )
+            # 保存失败归入整次操作，刷新及资料诊断随成员返回，回调不进入共享刷新任务。
+            by_account[ref] = tuple(notice for notice in notices if notice is not Notice.SAVE_FAILED)
+            if request.on_refresh is not None:
+                # 展示异常及并发移除导致的过期引用不影响其他账号。上面的真实取消仍直接传播。
+                with suppress(Exception, asyncio.CancelledError):
+                    request.on_refresh(self._accounts.view(ref, warnings=by_account[ref]))
+            return notices
 
         tasks = []
         try:
@@ -160,9 +172,8 @@ class CredentialPool:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
-        failed = frozenset(ref for ref, notices in zip(candidates, results) if Notice.REFRESH_FAILED in notices)
         warnings = (Notice.SAVE_FAILED,) if any(Notice.SAVE_FAILED in notices for notices in results) else ()
-        return self.summary(self._accounts.members(members), failed=failed, warnings=warnings)
+        return self.summary(self._accounts.members(members), by_account=by_account, warnings=warnings)
 
     async def preview(
         self, account: AccountRef, context: "EngineContext", connection: ConnectionOptions, num_workers: int, per_cred_ratio: float
@@ -243,13 +254,17 @@ class CredentialPool:
         if commit:
             self._accounts.commit(tx.account, amount, is_vip)
 
-    async def _resync(self, ref: AccountRef, gateway: "KmoeGateway") -> None:
-        await self._accounts.refresh_member(ref, gateway, needed=lambda value: not recently_synced(value), abort_batch=asyncio.Event())
+    async def _resync(self, ref: AccountRef, gateway: "KmoeGateway", warn: Optional[Callable[[Notice], None]]) -> None:
+        # 不依赖是否预留成功：即使本次必须跳过该候选，刷新结果也应报告给发起它的卷。
+        notices = await self._accounts.refresh_member(ref, gateway, needed=lambda value: not recently_synced(value), abort_batch=asyncio.Event())
+        if warn is not None:
+            for notice in notices:
+                warn(notice)
 
-    async def exhausted(self, tx: Reservation, gateway: "KmoeGateway") -> None:
+    async def exhausted(self, tx: Reservation, gateway: "KmoeGateway", *, warn: Optional[Callable[[Notice], None]] = None) -> None:
         """明确拒绝只改变可选状态，不推断站点是否扣费，也不重试本轮同一账号。"""
         if self._accounts.mark_exhausted(tx.account, tx.sent):
-            await self._resync(tx.account, gateway)
+            await self._resync(tx.account, gateway, warn)
             if self._accounts.candidate(tx.account):
                 remaining = self.available(tx.account)
                 if remaining is None or remaining < 0.1:
@@ -257,7 +272,14 @@ class CredentialPool:
 
     @asynccontextmanager
     async def attempt(
-        self, ref: AccountRef, size_mb: float, gateway: "KmoeGateway", num_workers: int, per_cred_ratio: float
+        self,
+        ref: AccountRef,
+        size_mb: float,
+        gateway: "KmoeGateway",
+        num_workers: int,
+        per_cred_ratio: float,
+        *,
+        warn: Optional[Callable[[Notice], None]] = None,
     ) -> AsyncIterator[Optional[Reservation]]:
         self._check_open()
         if not self._accounts.candidate(ref):
@@ -273,7 +295,7 @@ class CredentialPool:
             if self._accounts.candidate(ref):
                 remaining = self.available(ref)
                 if remaining is not None and remaining < size_mb:
-                    await self._resync(ref, gateway)
+                    await self._resync(ref, gateway, warn)
                 tx = self.reserve(ref, size_mb)
             yield tx
         finally:

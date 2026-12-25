@@ -10,7 +10,18 @@ if TYPE_CHECKING:
 class _Parser(ArgumentParser):
     def error(self, message: str):
         # argparse 会将未知参数或错误取值原样插入消息，可能包含口令、代理或临时地址。
-        super().error("参数无效或缺少必填项，请用 --help 核对当前命令的输入")
+        hint = "请用 --help 核对当前命令的输入"
+        for action in self._actions:
+            if not action.option_strings:
+                continue
+            name = "/".join(action.option_strings)
+            if message.startswith(f"argument {name}:"):
+                hint = f"请检查 {name}：{action.help}"
+                break
+            if action.required and message == f"the following arguments are required: {name}":
+                hint = f"请提供 {name}（{action.help}）"
+                break
+        super().error(f"参数无效或缺少必填项，{hint}")
 
 
 def argument_parser() -> ArgumentParser:

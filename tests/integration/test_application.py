@@ -4,6 +4,7 @@ import ast
 import asyncio
 import io
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -114,10 +115,40 @@ def test_interactive_download_with_and_without_color(config, monkeypatch, no_col
             args = argument_parser().parse_args(["download", "-l", "/c/1.htm", "-v", "1", "-d", str(config.parent), "--disable-multi-part"])
             assert await run(args, console=console) == 0 and mock.busy.is_set()
             frame = output.getvalue()
-            assert "[Kmoe][示例][卷1].epub" in frame and "100.0%" in frame and "完成 1，跳过 0，失败 0，取消 0" in frame
+            plain = re.sub(r"\x1b\[[0-9;]*m", "", frame)
+            assert "[Kmoe][示例][卷1].epub" in frame and "100.0%" in frame and "完成 1，跳过 0，失败 0，取消 0" in plain
+            assert ("\x1b[1;32m完成 1" in frame) is not no_color
+            assert ("完成 1，跳过 0，失败 0，取消 0" in frame) is no_color
             assert ("\x1b[34m" in frame) is not no_color and ("\x1b[32m完成" in frame) is not no_color
             assert frame.count("\x1b[?25l") == frame.count("\x1b[?25h") > 0 and "进度展示已停止" not in frame
             assert not any(secret in frame for secret in ("demo-input", "/getdownurl.php", "/content", "fixture-content"))
+
+    asyncio.run(asyncio.wait_for(exercise(), 12))
+
+
+@pytest.mark.parametrize("mode", ["interactive", "log"])
+def test_repeat_download_lists_only_skipped_filenames_once(config, mode):
+    async def exercise():
+        async with station() as (url, mock):
+            async with api.KmdrEngine() as engine:
+                await prepare(engine, url)
+
+            async def download(volumes):
+                output = io.StringIO()
+                console = Console(file=output, force_terminal=True, force_interactive=True, legacy_windows=False, width=100, log_path=False)
+                argv = ["--mode", mode, "download", "-l", "/c/1.htm", "-v", volumes, "-d", str(config.parent), "--disable-multi-part"]
+                assert await run(argument_parser().parse_args(argv), console=console) == 0
+                return re.sub(r"\x1b\[[0-9;]*m", "", output.getvalue())
+
+            notices = [f"[Kmoe][示例][卷{i}].epub 已经存在，已跳过" for i in (1, 2, 3)]
+            assert "已经存在" not in await download("1")
+            mixed = await download("all")
+            assert mixed.count(notices[0]) == 1 and mixed.count("已经存在") == 1 and "完成 2，跳过 1" in mixed
+            again = await download("all")
+            assert all(again.count(line) == 1 for line in notices)
+            assert again.index(notices[0]) < again.index(notices[1]) < again.index(notices[2]) < again.index("批次已完成")
+            assert "选中 3，完成 0，跳过 3，失败 0，取消 0" in again
+            assert mock.calls.count(("/getdownurl.php", "one")) == mock.calls.count(("/content", None)) == 3
 
     asyncio.run(asyncio.wait_for(exercise(), 12))
 

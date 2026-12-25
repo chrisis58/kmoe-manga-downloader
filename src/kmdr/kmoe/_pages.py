@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup, Tag
 from ._scripts import calls, literal, script_blocks
 from ._urls import http_origin, split_url
 from .errors import ResponseParseError, SiteRejected
-from .models import BookInfo, VolInfo, VolumeType
+from .models import BookInfo, IncompleteRows, VolInfo, VolumeType
 
 _BOOK_PATH = re.compile(r"(?:/|\./)?(?:m/)?c/([a-zA-Z0-9]+)\.htm")
 _SEARCH_TAGS = ("日語", "英文", "完結", "停更")
@@ -127,7 +127,7 @@ def parse_followed(html: str) -> tuple[BookInfo, ...]:
         skipped += 1
     if skipped and not books:
         raise ResponseParseError("FOLLOW_BOOKS_UNRESOLVABLE", "关注列表记录均无有效书页链接。")
-    return tuple(books)
+    return IncompleteRows(books) if skipped else tuple(books)
 
 
 def parse_book(page: BeautifulSoup, url: str, known: Optional[BookInfo]) -> BookInfo:
@@ -173,6 +173,7 @@ def parse_volumes(data) -> tuple[VolInfo, ...]:
     if not isinstance(rows, list):
         raise ResponseParseError("VOLUME_LIST_INVALID", "卷响应缺少有效的 voldata 列表。")
     volumes = []
+    incomplete = False
     for number, row in enumerate(rows, 1):
         prefix = f"第 {number} 条卷记录"
         if not isinstance(row, list) or len(row) < 12:
@@ -200,9 +201,14 @@ def parse_volumes(data) -> tuple[VolInfo, ...]:
         except (TypeError, ValueError, OverflowError) as exc:
             raise ResponseParseError("VOLUME_SIZE_INVALID", f"{prefix}的卷大小（字段 11）无效。") from exc
         try:
+            if isinstance(row[6], bool) or (isinstance(row[6], float) and not row[6].is_integer()):
+                raise ValueError
             pages = int(row[6])
+            if pages < 0:
+                raise ValueError
         except (TypeError, ValueError, OverflowError):
             pages = 0
+            incomplete = True
         extra = str(row[1])
         volumes.append(
             VolInfo(
@@ -216,4 +222,4 @@ def parse_volumes(data) -> tuple[VolInfo, ...]:
                 size,
             )
         )
-    return tuple(volumes)
+    return IncompleteRows(volumes) if incomplete else tuple(volumes)

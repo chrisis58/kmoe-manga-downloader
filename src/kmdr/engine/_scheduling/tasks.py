@@ -6,6 +6,7 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncIterator
 from contextvars import Context
 from dataclasses import astuple, dataclass, fields, replace
+from functools import partial
 from itertools import count
 from typing import TYPE_CHECKING, Optional
 from uuid import uuid4
@@ -15,7 +16,7 @@ from kmdr.kmoe.models import VolInfo
 from .._runtime.context import EngineContext
 from .._runtime.engine import _join_close
 from ..errors import BusinessError, CapacityError, CapacityReason, InvalidPlanError, PathConflictError, RecordUnavailableError, _failure_info
-from ..views import BatchResult, BatchSnapshot, Notice, SkipReason, SubmissionResult, VolumeResult, VolumeState, VolumeTaskSnapshot
+from ..views import BatchResult, BatchSnapshot, SkipReason, SubmissionResult, VolumeResult, VolumeState, VolumeTaskSnapshot
 from .execution import ExecutionContext, VolumeTask
 from .progress import BatchProgress
 
@@ -157,10 +158,11 @@ class DownloadTaskManager:
                         skip_reason=SkipReason.DUPLICATE,
                         original_task_id=original.task.task_id,
                         original_batch_id=original.task.batch_id,
+                        filename=os.path.basename(target),
                     )
                 )
             elif exists:
-                skipped.append(VolumeResult(volume, VolumeState.SKIPPED, skip_reason=SkipReason.EXISTS))
+                skipped.append(VolumeResult(volume, VolumeState.SKIPPED, skip_reason=SkipReason.EXISTS, filename=os.path.basename(target)))
             else:
                 task_id = f"{batch_id}/{index}"
                 task = VolumeTask(task_id, batch_id, view.book, volume, target, binding.account, binding.options, binding.implementation)
@@ -243,11 +245,17 @@ class DownloadTaskManager:
     async def _execute(self, job: _Job, slots: asyncio.Semaphore) -> None:
         task = job.task
         batch = self._records[task.batch_id]
-        warnings: list[Notice] = []
         try:
             job.validate()
             batch.progress.start(task.task_id)
-            context = ExecutionContext(task.account, slots, batch.progress.reporter(task.task_id), lambda: None, warn=warnings.append)
+            context = ExecutionContext(
+                task.account,
+                slots,
+                batch.progress.reporter(task.task_id),
+                lambda: None,
+                warn=partial(batch.progress.warn, task.task_id),
+                feedback=partial(batch.progress.feedback, task.task_id),
+            )
             job.runner = _spawn(self._run(job, context))
             result = await job.runner
         except asyncio.CancelledError:
@@ -260,10 +268,6 @@ class DownloadTaskManager:
             if volume is not result.volume:
                 result = replace(result, volume=volume)
 
-        # 保存警告也可能出现在失败或取消的收尾中，不能替代原执行结果。
-        if warnings:
-            notices = dict.fromkeys(item for item in (*result.warnings, *warnings) if type(item) is Notice)
-            result = replace(result, warnings=tuple(notices))
         self._settle(batch, job, result)
         if result.state is VolumeState.FAILED and batch.jobs:
             self._cancel(batch, by_failure=True)

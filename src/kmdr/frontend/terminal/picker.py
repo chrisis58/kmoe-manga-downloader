@@ -15,6 +15,12 @@ from .registry import LocalRegistry
 from .tables import show_books, show_volumes
 
 
+def _invalid_volume(hint: str) -> BusinessError:
+    error = BusinessError(12)
+    error.hint = hint
+    return error
+
+
 def resolve_volume(volume: str) -> Optional[set[int]]:
     if volume == "all":
         return None
@@ -25,13 +31,15 @@ def resolve_volume(volume: str) -> Optional[set[int]]:
         first, separator, last = item.strip().partition("-")
         last = last.strip() if separator else first
         if not first.strip().isdecimal() or not last.isdecimal():
-            raise BusinessError(12)
+            raise _invalid_volume("卷号格式无效，请使用 all、1,2,3 或 1-3,5")
         try:
             start, end = int(first), int(last)
         except ValueError:
-            raise BusinessError(12) from None
-        if start < 1 or end < start:
-            raise BusinessError(12)
+            raise _invalid_volume("卷号过长，请检查输入") from None
+        if start < 1 or end < 1:
+            raise _invalid_volume("卷号必须大于 0")
+        if end < start:
+            raise _invalid_volume("起始卷号必须小于或等于结束卷号")
         result.update(range(start, end + 1))
     return result
 

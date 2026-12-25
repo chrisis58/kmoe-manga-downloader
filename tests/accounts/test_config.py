@@ -32,6 +32,14 @@ def test_recognised_history_is_not_rewritten_on_read(target, sample, shape, enco
     asyncio.run(run())
 
 
+def test_western_locale_does_not_silently_reinterpret_legacy_text(monkeypatch):
+    # Windows 英文环境中 CP1252 能将部分中文历史样本解成另一份合法 JSON。
+    monkeypatch.setattr(storage.locale, "getpreferredencoding", lambda _do_setlocale: "cp1252")
+    with pytest.raises(ValueError, match="歧义"):
+        storage._decode('{"option":{"dest":"中"}}'.encode("gbk"))
+    assert storage._decode(b'{"option":{"dest":"caf\xe9"}}')["option"]["dest"] == "café"
+
+
 @pytest.mark.parametrize("name", ["ambiguous", "damaged-json", "damaged-encoding"])
 def test_unreliable_config_never_falls_back_to_defaults(target, sample, name):
     original = sample(name)

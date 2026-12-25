@@ -69,11 +69,11 @@ def test_attempt_limit_comes_from_each_batch(account_file, monkeypatch):
             ratios = []
 
             @asynccontextmanager
-            async def observe(ref, size, gateway, workers, ratio):
+            async def observe(ref, size, gateway, workers, ratio, **kwargs):
                 ratios.append((workers, ratio))
                 if len(ratios) == 2:
                     second_attempt.set()
-                async with original(ref, size, gateway, workers, ratio) as tx:
+                async with original(ref, size, gateway, workers, ratio, **kwargs) as tx:
                     yield tx
 
             monkeypatch.setattr(pool, "attempt", observe)
@@ -194,6 +194,8 @@ def test_final_part_failure(account_file, monkeypatch):
                 release_cleanup.set()
                 release_server.set()
             assert sum(call.span == "bytes=0-3" for call in site.calls) == 2
+            failed = d.get_batch(batch).tasks[0]
+            assert (failed.retry_count, failed.retries_left, failed.completed_parts) == (1, 1, ())
             assert result.summary == api.BatchSummary(2, failed=1, cancelled=1)
             assert result.first_failure.diagnostic == "PART_REQUEST_FAILED"
             assert result.volumes[1].cancelled_by_failure and not file_for(p).exists()
@@ -216,7 +218,9 @@ def test_part_size_mismatch_fails_without_subscriber(account_file, shell):
             target.parent.mkdir()
             part = Path(str(target) + ".mp.001.downloading")
             part.write_bytes(BODY + b"!")
-            result = await d.wait((await d.submit(p)).batch_id)
+            batch = (await d.submit(p)).batch_id
+            result = await d.wait(batch)
+            assert d.get_batch(batch).tasks[0].completed_parts == ()
             assert result.summary == api.BatchSummary(1, failed=1)
             assert result.first_failure.diagnostic == "PART_SIZE_MISMATCH"
             assert part.read_bytes() == BODY + b"!" and not target.exists()

@@ -97,7 +97,7 @@ def _role_guard(private, shared, read_roots, error):
 
 def _ordinary_directory(path):
     status = path.lstat()
-    return stat.S_ISDIR(status.st_mode) and not status.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISDIR(status.st_mode) and not getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 
 def _startup(frame, local_temp, prefix, roles):
@@ -109,15 +109,17 @@ def _startup(frame, local_temp, prefix, roles):
     directories = [root, private, shared, *(private / name for name in ("home", "downloads", "runtime", "pytest"))]
     if not all(_ordinary_directory(path) and path.resolve(strict=True) == path for path in directories):
         raise RuntimeError("固定目录不存在或经过重定向")
+    if sys.platform == "linux" and (root.stat().st_uid != os.geteuid() or root.stat().st_mode & 0o077):
+        raise RuntimeError("隔离根必须为当前用户私有目录")
 
     line = frame(sys.stdin.buffer)
-    if not re.fullmatch(r"[0-9]{1,10} (probe|engine) [0-9a-f]{32}", line) or int(line.split()[0]) != os.getppid():
+    if not re.fullmatch(r"[0-9]{1,10} (probe|engine|crash) [0-9a-f]{32}", line) or int(line.split()[0]) != os.getppid():
         raise RuntimeError("固定角色启动票据无效")
     marker = private / ".launch"
     status = marker.lstat()
     if (
         not stat.S_ISREG(status.st_mode)
-        or status.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        or getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
         or status.st_nlink != 1
         or status.st_size != len(line) + 1
     ):
@@ -181,7 +183,7 @@ async def _probe_role(role, shared_target, private_target, receive, report, outs
 
     if any(name == "kmdr" or name.startswith("kmdr.") for name in sys.modules):
         raise RuntimeError("自测不应导入应用")
-    if platform.system() != "Windows" or Path(tempfile.gettempdir()) != private / "runtime":
+    if platform.system() not in {"Windows", "Linux"} or Path(tempfile.gettempdir()) != private / "runtime":
         raise RuntimeError("运行目录或进程内平台探测不匹配")
     if (private / "sentinel.txt").read_bytes() != role.encode("ascii") or any(
         name.startswith("KMOE_") or name.endswith("_PROXY") for name in os.environ
@@ -221,12 +223,16 @@ async def _probe_role(role, shared_target, private_target, receive, report, outs
 
 
 def main():
-    if sys.platform != "win32" or len(sys.argv) != 1 or sys.flags.optimize or not sys.flags.isolated or not sys.flags.no_site:
-        raise SystemExit("只允许固定的 Windows 隔离引导，且不得优化")
+    if sys.platform not in {"win32", "linux"} or len(sys.argv) != 1 or sys.flags.optimize or not sys.flags.isolated or not sys.flags.no_site:
+        raise SystemExit("只允许固定的 Windows/Linux 隔离引导，且不得优化")
     # 不加载 .pth、sitecustomize 或用户 site；只使用同一解释器的依赖目录。
-    executable_dir = Path(sys.executable).resolve().parent
-    prefix = executable_dir.parent if executable_dir.name.casefold() == "scripts" else executable_dir
-    dependencies = prefix / "Lib" / "site-packages"
+    if sys.platform == "linux":
+        # venv 的 python 常为符号链接，不能跟随链接回到基础解释器。
+        dependencies = Path(sys.executable).parent.parent / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    else:
+        executable_dir = Path(sys.executable).resolve().parent
+        prefix = executable_dir.parent if executable_dir.name.casefold() == "scripts" else executable_dir
+        dependencies = prefix / "Lib" / "site-packages"
     sys.path[:0] = [str(REPO), str(REPO / "src"), str(dependencies)]
 
     import ssl
@@ -243,8 +249,11 @@ def main():
     sys.addaudithook(_role_guard(private, shared, roots, OutsideSandbox))
     marker.unlink()
     # 避免 Windows Python 3.9 的 platform.uname() 派生 ver。
-    version = sys.getwindowsversion()
-    platform._uname_cache = platform.uname_result("Windows", "offline", str(version.major), f"{version.major}.{version.minor}.{version.build}", "")
+    if sys.platform == "win32":
+        version = sys.getwindowsversion()
+        platform._uname_cache = platform.uname_result(
+            "Windows", "offline", str(version.major), f"{version.major}.{version.minor}.{version.build}", ""
+        )
     if any(name == "kmdr" or name.startswith("kmdr.") for name in sys.modules):
         raise RuntimeError("隔离引导完成前不允许导入应用")
     relative, local = _targets(private, shared)
@@ -252,7 +261,7 @@ def main():
 
     async def receive():
         command = await asyncio.to_thread(_frame, sys.stdin.buffer)
-        if command not in REPLIES:
+        if command not in REPLIES and not (mode == "crash" and role == "a" and command == "crash"):
             raise RuntimeError("禁止非固定协议动作")
         return command
 
@@ -267,7 +276,7 @@ def main():
         if mode == "probe":
             asyncio.run(_probe_role(role, relative, local, receive, report, OutsideSandbox))
         else:
-            asyncio.run(run_role(role, relative, local, receive, report))
+            asyncio.run(run_role(role, relative, local, receive, report, crash=mode == "crash"))
 
 
 if __name__ == "__main__":

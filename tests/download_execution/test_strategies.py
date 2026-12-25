@@ -151,6 +151,8 @@ def test_stream_retry_and_cancel_preserve_checkpoint(account_file, monkeypatch, 
             try:
                 await asyncio.wait_for(retry.wait(), 5)
                 await asyncio.wait_for(written(), 5)
+                task = d.get_batch(batch).tasks[0]
+                assert (task.retry_count, task.retries_left, task.completed_parts, task.fell_back) == (1, 1, (), False)
                 await d.cancel_batch(batch)
                 result = await d.wait(batch)
             finally:
@@ -183,11 +185,13 @@ def test_failover_conditions_and_next_volume(account_file, method, mode):
             result = await d.wait((await d.submit(p)).batch_id)
             if mode == "expired":
                 assert result.summary == api.BatchSummary(2, completed=2)
+                assert result.volumes[1].warnings == ()
                 expected = [("alpha", "01"), ("beta", "01"), ("beta", "02")]
             else:
                 assert result.summary == api.BatchSummary(1, failed=1)
                 assert result.first_failure.code == (23 if mode == "exhausted" else 51)
                 expected = [("alpha", "01"), ("beta", "01")] if mode == "exhausted" else [("alpha", "01")]
+            assert result.warnings == result.volumes[0].warnings == (() if mode == "ordinary" else (api.Notice.ACCOUNT_EXPIRED,))
             assert [(c.account, c.volume) for c in site.calls if c.kind == method] == expected
             assert not (await engine._context.pool())._reservations
         saved = json.loads(path.read_bytes())
@@ -216,6 +220,7 @@ def test_overestimated_balance_rejection_does_not_replay(account_file, age, coun
             d = engine.get(api.FailoverReferViaDownloader)
             p = await plan(d, account)
             result = await d.wait((await d.submit(p)).batch_id)
+            assert result.warnings == result.volumes[0].warnings == (api.Notice.QUOTA_REJECTED,)
             expected = [Call("refer", "alpha", "01", None)]
             if age:
                 expected.append(Call("account", "alpha", None, None))
@@ -277,6 +282,9 @@ def test_confirm_point(account_file, monkeypatch, shell, case, code, charged):
             assert len(commits) == int(bool(charged))
             assert not (await engine._context.pool())._reservations
             assert "private-link" not in repr(result)
+            task = d.get_batch(batch).tasks[0]
+            assert task.fell_back is (case == "fallback")
+            assert (task.completed_parts, task.retry_count, task.retries_left) == ((), 0, None)
             if case == "fallback":
                 assert result.summary.completed == 1 and file_for(p).read_bytes() == BODY
                 assert site.calls == [Call("direct", "alpha", "01", "bytes=0-0"), Call("direct", "alpha", "01", None)]

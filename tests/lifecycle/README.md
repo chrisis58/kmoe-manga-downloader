@@ -67,4 +67,18 @@ T 和 Planner 分别在 Windows build 26300、同一系统账户和登录会话�
 
 首轮 A 持有共享目标，B 竞争返回 14，未打开或创建共享配置，仍可保存并读回私有配置。A 正常退出引擎后，原持有进程仍在运行；B 随即取得独占，保存 `retry=22` 并重启引擎读回。第二轮角色互换，A 竞争同样返回 14，未打开或改写已有共享配置。B 释放独占后进程仍在运行，A 取得独占后先读回 `22`，再写入 `21` 并重启引擎读回。
 
-`tests.offline_pair_probe` 和 `tests.offline_pair` 是零参数固定入口，必须使用非优化模式，不单独运行 `check_pair.py`。外层负责隔离、协调、限时和回收；这些测试守卫不是操作系统沙箱。这里只验证正常退出，未验证异常终止、跨登录会话、注销后引擎存活或 Linux、macOS 原生行为。5.6 保持未完成。
+`tests.offline_pair_probe` 和 `tests.offline_pair` 是零参数固定入口，必须使用非优化模式，不单独运行 `check_pair.py`。外层负责隔离、协调、限时和回收；这些测试守卫不是操作系统沙箱。以上是此前仅验证 Windows 正常退出的记录。
+
+### 5.6 本轮：Windows 与 Linux 同会话正常释放及异常终止
+
+在仓库根目录使用安装好依赖的解释器，依次运行：
+
+```sh
+python -B -m tests.offline -q tests/lifecycle/test_exclusive.py tests/lifecycle/test_scope.py tests/lifecycle/test_config_writes.py tests/test_offline_pair.py tests/test_offline_isolation.py
+python -B -m tests.offline_pair_probe
+python -B -m tests.offline_pair
+```
+
+Windows 3.9、3.13 及 WSL2 Ubuntu 22.04 普通用户 3.10 均通过隔离探针和两组真实进程测试。Linux 在 `/tmp` 下创建当前用户私有目录，不从环境指定路径。第一组仍由两个独立进程交换持有者。第二组使用新的临时目录和两个新进程：A 持锁，B 确认占用返回 14、共享配置未被访问且私有配置仍可保存。外层此时才让 A 在引擎作用域内调用 `os._exit(86)`，不运行清理；确认退出码为 86 后，B 必须无需清理锁文件即可获取独占、保存并重启读回。普通退出或其他错误码均不算通过。
+
+本轮不模拟不同登录会话、注销后进程存活或 macOS 专项，见变更的 EX-1、EX-2。

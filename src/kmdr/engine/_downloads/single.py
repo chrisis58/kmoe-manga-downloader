@@ -92,6 +92,7 @@ class SingleDownloader(PlannedDownloader):
                 resumable=prepared.resumable,
                 callback=partial(callback, task.book, task.volume) if callback else None,
                 report=context.report,
+                feedback=context.feedback,
             )
             if warnings is None:
                 return skipped(task)

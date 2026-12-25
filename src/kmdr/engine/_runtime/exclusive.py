@@ -20,6 +20,11 @@ def _resolve(source: Path) -> Path:
     path = source
     for _ in range(40):
         parent = path.parent.resolve(strict=True)
+        # 部分 Windows Python 3.9 会在解析已存在的父目录时移除扩展前缀。
+        # 先恢复调用方的路径语义，再拼接尚未创建的字面文件名，否则尾点和空格会被 Win32 折叠。
+        if os.name == "nt" and path.drive.startswith("\\\\?\\") and not parent.drive.startswith("\\\\?\\"):
+            name = str(parent)
+            parent = Path("\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name)
         path = parent / path.name
         try:
             mode = path.lstat().st_mode

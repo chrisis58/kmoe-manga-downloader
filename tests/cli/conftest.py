@@ -1,6 +1,7 @@
 import io
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,7 +33,15 @@ def invoke():
                 events.append("exit")
 
         output = io.StringIO()
-        console = Console(file=output, width=200, force_terminal=tty, force_interactive=tty, legacy_windows=False, log_path=False)
+        console = Console(
+            file=output,
+            width=200,
+            force_terminal=tty,
+            force_interactive=tty,
+            legacy_windows=False,
+            log_path=False,
+            get_datetime=lambda: datetime(2025, 10, 28, 19, 38, 42),
+        )
         args = argument_parser().parse_args(argv)
         result = await run(args, console=console, engine_factory=engine)
         return result, output.getvalue(), events

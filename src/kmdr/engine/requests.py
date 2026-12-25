@@ -1,9 +1,12 @@
 """单次调用的输入。没有显式指定的下载设置由引擎合并，不以展示用的遮盖文本回填。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal, Optional, Union
 
 from kmdr.kmoe.models import BookInfo
+
+from .views import AccountView
 
 
 @dataclass(frozen=True)
@@ -46,16 +49,17 @@ class StatusRequest:
 
 @dataclass(frozen=True)
 class AccountListRequest:
-    """只控制本次账号刷新并发，不修改引擎下载上限。"""
+    """只控制本次账号刷新并发。每项刷新结束后同步通知一次；回调只做轻量展示，不应阻塞。"""
 
     num_workers: int = 3
     connection: ConnectionOptions = ConnectionOptions()
+    on_refresh: Optional[Callable[[AccountView], None]] = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
 class AddAccountRequest:
     username: str
-    password: str = field(repr=False, metadata={"sensitive": True})
+    password: Optional[str] = field(repr=False, metadata={"sensitive": True})
     order: int = 0
     note: Optional[str] = None
     connection: ConnectionOptions = ConnectionOptions()

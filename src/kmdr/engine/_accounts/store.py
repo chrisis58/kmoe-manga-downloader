@@ -409,7 +409,13 @@ class AccountStore:
             raise BusinessError(21)
         profile = await _account_request(gateway.account_for(credential=sent))
         self._refreshes.check_running()
-        warnings = (Notice.PROFILE_USER_TOTAL_MISSING,) if getattr(profile, "diagnostic", None) == "PROFILE_USER_TOTAL_MISSING" else ()
+        # 只投影协议明确给出的诊断。单纯余额未知不等于解析失败，非 VIP 不要求 VIP 额度。
+        warnings = ()
+        diagnostic = getattr(profile, "diagnostic", None)
+        if diagnostic == "PROFILE_USER_TOTAL_MISSING":
+            warnings = (Notice.PROFILE_USER_TOTAL_MISSING,)
+        elif diagnostic == "PROFILE_QUOTA_INCOMPLETE":
+            warnings = (Notice.INCOMPLETE_METADATA,)
         return sent.verified(profile), warnings
 
     async def authenticate(self, request: AuthRequest, gateway: "KmoeGateway") -> AuthResult:
@@ -668,7 +674,7 @@ class AccountStore:
             account.adopt(value, login=True)
             self._config.stage_member(len(self._members), value)
             self._members.append(account)
-            return OperationResult(True, await self.save())
+            return OperationResult(True, verified.warnings + await self.save())
 
     async def update(self, request: UpdateAccountRequest) -> OperationResult:
         with self._write(request.username):

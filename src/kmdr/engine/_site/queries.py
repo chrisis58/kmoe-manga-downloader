@@ -6,17 +6,20 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, TypeVar, Union
 
 from kmdr.kmoe.errors import KmoeError
+from kmdr.kmoe.models import BookInfo, IncompleteRows
 
 from .._runtime.context import component
 from ..contracts import Authenticator, AuthProvider, Cataloger, Lister, shared_auth
 from ..errors import BusinessError
 from ..models import BookDetails
 from ..requests import AuthRequest, CatalogRequest, ConnectionOptions, ListRequest
-from ..views import AuthResult, CatalogPage
+from ..views import AuthResult, CatalogPage, Notice
 from .mirrors import select_site
 from .urls import is_public_book_link
 
 if TYPE_CHECKING:
+    from kmdr.kmoe.client import BookDetails as ProtocolBookDetails
+
     from .._accounts.credentials import CredentialSnapshot
     from .._runtime.context import EngineContext
     from .mirrors import SelectedSite
@@ -40,6 +43,15 @@ async def _credential(context: "EngineContext", auth: Optional[AuthProvider]) ->
     return (await context.accounts()).snapshot(result.account)
 
 
+def _follow_warnings(books: tuple[BookInfo, ...]) -> tuple[Notice, ...]:
+    warnings = []
+    if isinstance(books, IncompleteRows):
+        warnings.append(Notice.FOLLOW_ROWS_SKIPPED)
+    if any(not (book.author and book.status and book.last_update) for book in books):
+        warnings.append(Notice.INCOMPLETE_METADATA)
+    return tuple(warnings)
+
+
 def _validate_catalog(request: CatalogRequest, auth: Optional[AuthProvider]) -> None:
     if request.keyword is None:
         if auth is None:
@@ -56,9 +68,15 @@ async def _catalog(context: "EngineContext", site: "SelectedSite", request: Cata
     if request.keyword is None:
         if credential is None:
             raise BusinessError(21)
-        return CatalogPage(await _query(site.credential_gateway().followed_for, credential=credential))
+        books = await _query(site.credential_gateway().followed_for, credential=credential)
+        return CatalogPage(books, warnings=_follow_warnings(books))
     page = await _query(site.gateway.search_for, request.keyword, request.page, credential=credential)
     return CatalogPage(page.books, page=page.page, total_pages=page.total_pages)
+
+
+def _book_view(details: "ProtocolBookDetails") -> BookDetails:
+    warnings = (Notice.INCOMPLETE_METADATA,) if isinstance(details.volumes, IncompleteRows) else ()
+    return BookDetails(details.book, details.volumes, warnings=warnings)
 
 
 async def _details(context: "EngineContext", site: "SelectedSite", request: ListRequest, auth: Optional[AuthProvider]) -> BookDetails:
@@ -73,13 +91,13 @@ async def _details(context: "EngineContext", site: "SelectedSite", request: List
         if exc.code != 44 or auth is None or not site.allows_credentials:
             raise
     else:
-        return BookDetails(details.book, details.volumes)
+        return _book_view(details)
     # 原访问受限异常必须离开 except；认证或重查失败时不能把原异常链带到前端。
     credential = await _credential(context, auth)
     details = await _query(
         site.credential_gateway().book_details_for, request.url, known_book=request.book, credential=credential, retry_budget=retry_budget
     )
-    return BookDetails(details.book, details.volumes)
+    return _book_view(details)
 
 
 @component

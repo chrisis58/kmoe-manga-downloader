@@ -86,6 +86,27 @@ def test_search_command_links_only_absolute_public_book_and_escapes_content():
     assert "hidden-tag" not in raw and not term.console._live
 
 
+@pytest.mark.parametrize("tty", [True, False])
+def test_zero_pages_are_not_treated_as_unknown_totals(tty):
+    term = memory(tty=tty)
+    show_books(term, api.CatalogPage((), 1, 0), keyword="示例")
+    assert "第 1/0 页" in " ".join(term.console.export_text().split())
+    if tty:
+        show_volumes(term, replace(DETAILS, volumes=(replace(VOLUMES[0], pages=0),)))
+        text = term.console.export_text()
+        assert "未知" not in text and " 0 " in text
+
+
+def test_log_pool_includes_nickname_sync_order_and_empty_hint():
+    term = memory(tty=False)
+    show_pool(term, POOL)
+    text = term.console.export_text()
+    assert text.index("fixture-a") < text.index("fixture-b") and "昵称：[b]读者[/b]" in text
+    assert "最后更新：2026-" in text and "最后更新：-" in text and "\x1b" not in text
+    show_pool(term, api.AccountListResult((), None))
+    assert "kmdr pool add" in term.console.export_text()
+
+
 def test_selection_renders_original_columns_and_groups_by_type(monkeypatch):
     term = memory()
     replies = iter(["2", "2"])

@@ -21,12 +21,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # 26.04 没有 setup-python 的 3.9 发行包。
+        os: [ubuntu-22.04, windows-latest, macos-latest]
         python: ['3.9', '3.13']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
       PYTHONIOENCODING: utf-8
+      # 历史样本固定比较 UTF-8 与 GBK；另有专测验证 CP1252 解码歧义必须拒绝。
+      PYTHONUTF8: '1'
 
     steps:
     - name: Checkout code
@@ -66,9 +69,13 @@ jobs:
     - name: Run offline suite without site credentials
       run: python -B -m tests.offline -q -rs tests
 
-    - name: Check Windows process exclusivity and release
-      if: runner.os == 'Windows'
-      run: python -B -m tests.offline_pair
+    - name: Check process exclusivity, normal release and abrupt exit
+      if: runner.os == 'Windows' || runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -eu
+        python -B -m tests.offline_pair_probe
+        python -B -m tests.offline_pair
 
     - name: Prepare build and test wheels
       run: python -m pip wheel --wheel-dir "${{ runner.temp }}/dependencies" . pytest poetry-core "poetry-dynamic-versioning>=1,<2"

@@ -50,3 +50,4 @@ class ExecutionContext:
     site: Optional["SelectedSite"] = None  # 池模式在预留前选站，委托复用该次选择。
     warn: Callable[[Notice], None] = lambda notice: None  # 异常和取消也保留本次尝试产生的警告。
     sent: Optional["CredentialUse"] = None  # 预留时已固定的账号和代次，不借用后续换入的凭证。
+    feedback: Callable[[str, int], None] = lambda kind, value: None  # 分片完成、重试和回退，仅更新展示状态。

@@ -1,6 +1,5 @@
 """交互终端的 1.4 风格视图。所有可变文字均作为 Text 渲染，不解释为标记。"""
 
-from datetime import datetime
 from typing import Optional
 
 from rich import box
@@ -12,7 +11,7 @@ from rich.text import Text
 
 from kmdr.engine import AccountListResult, AccountView, BookDetails, CatalogPage, ConfigView, DownloadPlanView
 
-from .output import Terminal, account_text, catalog_text, config_items, config_text, literal, mb, pool_text, preview_text, quota_lines
+from .output import Terminal, account_text, catalog_text, config_items, config_text, last_sync, literal, mb, pool_text, preview_text, quota_lines
 
 
 class _Rows:
@@ -68,9 +67,10 @@ def show_books(terminal: Terminal, page: CatalogPage, *, keyword: Optional[str] 
         for index, book in enumerate(page.books, 1):
             rows.add(index, book.name, book.author, book.last_update, book.status)
     else:
+        pages = page.total_pages if page.total_pages is not None else "?"
         rows = _Rows(
             terminal,
-            Text(f"搜索 '{literal(keyword)}' 的结果 [第 {page.page or 1}/{page.total_pages or '?'} 页]", style="table.title"),
+            Text(f"搜索 '{literal(keyword)}' 的结果 [第 {page.page or 1}/{pages} 页]", style="table.title"),
             Column("书名", style="cyan"),
             Column("作者", style="green"),
             Column("状态", style="blue"),
@@ -151,15 +151,6 @@ def show_account(terminal: Terminal, view: AccountView) -> None:
         terminal.show(line)
 
 
-def _last_sync(timestamp: Optional[float]) -> str:
-    if not timestamp:
-        return "-"
-    try:
-        return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
-    except (ValueError, OverflowError, OSError):
-        return "-"
-
-
 def _reset_days(view: AccountView) -> str:
     if not view.quota_known:
         return "未知"
@@ -178,6 +169,12 @@ def show_pool(terminal: Terminal, result: AccountListResult) -> None:
         terminal.show("凭证池为空，请先使用 'kmdr pool add' 命令添加凭证。")
         terminal.warnings(result.warnings)
         return
+    terminal.console.print(pool_table(terminal, result.accounts))
+    terminal.show(f"剩余可用总额度: {mb(result.total_available_mb)}")
+    terminal.warnings(result.warnings)
+
+
+def pool_table(terminal: Terminal, accounts: tuple[AccountView, ...]) -> Table:
     rows = _Rows(
         terminal,
         Text("凭证池状态", style="table.title"),
@@ -192,7 +189,7 @@ def show_pool(terminal: Terminal, result: AccountListResult) -> None:
         minimum=72,
         rounded=True,
     )
-    for view in sorted(result.accounts, key=lambda item: (item.order is None, item.order)):
+    for view in sorted(accounts, key=lambda item: (item.order is None, item.order)):
         status = _status(view)
         for warning in view.warnings:
             status.append(f"\n警告：{warning.value}", style="yellow")
@@ -203,12 +200,10 @@ def show_pool(terminal: Terminal, result: AccountListResult) -> None:
             f"{view.available_mb:.1f} MB" if view.quota_known else "未知",
             _reset_days(view),
             status,
-            _last_sync(view.last_sync),
+            last_sync(view.last_sync),
             view.note or "-",
         )
-    terminal.console.print(rows.table)
-    terminal.show(f"剩余可用总额度: {mb(result.total_available_mb)}")
-    terminal.warnings(result.warnings)
+    return rows.table
 
 
 def _columns(terminal: Terminal, *items) -> None:

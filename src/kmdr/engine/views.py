@@ -52,7 +52,10 @@ class Notice(Enum):
     CALLBACK_FAILED = "完成回调失败"
     RATIO_RESET = "每个凭证的并发比例必须在 (0, 1] 内，已使用默认值 1.0"
     INCOMPLETE_METADATA = "部分非必要资料缺失"
+    FOLLOW_ROWS_SKIPPED = "关注列表中部分记录无法识别，已跳过"
     PROFILE_USER_TOTAL_MISSING = "普通月额度缺失，余额未知（PROFILE_USER_TOTAL_MISSING）"
+    ACCOUNT_EXPIRED = "当前账号登录已失效，将尝试其他可用账号"
+    QUOTA_REJECTED = "当前账号额度不足，将尝试其他可用账号"
 
 
 class Verification(Enum):
@@ -277,11 +280,12 @@ class VolumeResult:
     original_batch_id: Optional[str] = None
     cancelled_by_failure: bool = False
     warnings: tuple[Notice, ...] = ()
+    filename: Optional[str] = None  # 提交时跳过的卷没有任务快照，仍保留目标文件名。
 
     def __post_init__(self):
         _expect(self.volume, VolInfo)
         _expect(self.state, VolumeState)
-        _optional(str, self.task_id, self.original_task_id, self.original_batch_id)
+        _optional(str, self.task_id, self.original_task_id, self.original_batch_id, self.filename)
         _expect(self.cancelled_by_failure, bool)
         if self.skip_reason is not None:
             _expect(self.skip_reason, SkipReason)
@@ -321,6 +325,9 @@ class BatchResult:
         object.__setattr__(self, "warnings", _items(self.warnings, Notice))
 
 
+_MAX_PARTS = 100  # 与传输层的分片上限一致，不保留逐次传输事件。
+
+
 @dataclass(frozen=True)
 class VolumeTaskSnapshot:
     """按任务标识而非卷名定位。有效字节数不包括废弃分片，总量允许未知。"""
@@ -334,6 +341,11 @@ class VolumeTaskSnapshot:
     total_bytes: Optional[int] = None
     result: Optional[VolumeResult] = None
     filename: Optional[str] = None  # 只公开目标文件名，不包含本地目录。
+    completed_parts: tuple[int, ...] = ()  # 按完成顺序，编号从 1 开始。
+    retry_count: int = 0
+    retries_left: Optional[int] = None  # 最近一次重试对应的剩余次数。
+    fell_back: bool = False
+    notices: tuple[Notice, ...] = ()
 
     def __post_init__(self):
         _expect(self.volume, VolInfo)
@@ -344,6 +356,16 @@ class VolumeTaskSnapshot:
         _optional(str, self.filename)
         if self.result is not None:
             _expect(self.result, VolumeResult)
+        _scalars(int, self.retry_count)
+        _optional(int, self.retries_left)
+        _expect(self.fell_back, bool)
+        if self.retry_count < 0 or (self.retries_left is not None and self.retries_left < 0):
+            raise ValueError("重试次数不能为负数")
+        parts = _items(self.completed_parts, int)
+        if any(not 1 <= number <= _MAX_PARTS for number in parts):
+            raise ValueError("分片编号超出范围")
+        object.__setattr__(self, "completed_parts", tuple(dict.fromkeys(parts)))
+        object.__setattr__(self, "notices", tuple(dict.fromkeys(_items(self.notices, Notice))))
 
 
 @dataclass(frozen=True)

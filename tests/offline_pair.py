@@ -1,4 +1,4 @@
-"""Windows 5.6 专用：python -B -m tests.offline_pair（不接受参数）。"""
+"""Windows/Linux 独占专项：python -B -m tests.offline_pair（不接受参数）。"""
 
 import ctypes
 import os
@@ -20,6 +20,7 @@ FRAME_LIMIT = 96
 STEP_TIMEOUT = 10
 PAIR_TIMEOUT = 60
 CLEANUP_TIMEOUT = 5
+CRASH_EXIT = 86
 
 
 class PairError(RuntimeError):
@@ -31,12 +32,17 @@ class _ProtocolEOF(PairError):
 
 
 def _require_entry():
-    if sys.platform != "win32" or len(sys.argv) != 1 or sys.flags.optimize:
-        raise SystemExit("仅允许在 Windows 无参数、非优化模式启动固定双角色验证")
+    if sys.platform not in {"win32", "linux"} or len(sys.argv) != 1 or sys.flags.optimize:
+        raise SystemExit("仅允许在 Windows 或 Linux 无参数、非优化模式启动固定双角色验证")
 
 
 def _local_temp():
     # 不让 TEMP、HOME、cwd 或命令行指定本次运行的根或其父目录。
+    if sys.platform == "linux":
+        base = Path("/tmp")
+        if base.resolve(strict=True) != base or not base.is_dir() or not base.stat().st_mode & 0o1000:
+            raise PairError("需要未重定向且带粘滞位的系统临时目录")
+        return base
     local_appdata = (ctypes.c_ubyte * 16).from_buffer_copy(uuid.UUID("f1b32785-6fba-4fcf-9d55-7b8e7f157091").bytes_le)
     shell = ctypes.WinDLL("shell32")
     free = ctypes.WinDLL("ole32").CoTaskMemFree
@@ -141,7 +147,7 @@ def _launch(root, role, mode, peers):
     return peer
 
 
-def _scenario(a, b, deadline):
+def _scenario(a, b, deadline, *, crash=False):
     def step(peer, command):
         _send(peer.process.stdin, command)
         peer.expect(REPLIES[command], deadline)
@@ -150,6 +156,14 @@ def _scenario(a, b, deadline):
         step(holder, "hold")
         step(contender, "busy")
         step(contender, "private")
+        if crash:
+            # 单独的一对角色。只接受持锁角色在固定协议位置主动异常退出。
+            _send(holder.process.stdin, "crash")
+            if holder.process.wait(timeout=_remaining(deadline)) != CRASH_EXIT:
+                raise PairError("持锁进程未按预期异常退出")
+            step(contender, "reopen")
+            step(contender, "stop")
+            return
         step(holder, "release")
         if holder.process.poll() is not None:
             raise PairError("原持有进程必须在重新取得锁时仍存活")
@@ -185,7 +199,9 @@ def _reap(peers):
     return len(exited) == len(started)
 
 
-def _run_pair(*, probe=False):
+def _run_pair(*, probe=False, crash=False):
+    if probe and crash:
+        raise PairError("设施自测不能运行引擎异常退出场景")
     base = _local_temp()
     root = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX, dir=base))
     if root.resolve(strict=True) != root or root.parent != base:
@@ -199,13 +215,15 @@ def _run_pair(*, probe=False):
                 (private / name).mkdir(parents=True)
             (private / "sentinel.txt").write_bytes(role.encode("ascii"))
         deadline = time.monotonic() + PAIR_TIMEOUT
-        a, b = (_launch(root, role, "probe" if probe else "engine", peers) for role in ROLES)
+        mode = "probe" if probe else "crash" if crash else "engine"
+        a, b = (_launch(root, role, mode, peers) for role in ROLES)
         for peer in (a, b):
             peer.expect(f"ready-{peer.role}", deadline)
-        _scenario(a, b, deadline)
+        _scenario(a, b, deadline, crash=crash)
         for peer in (a, b):
-            if peer.process.wait(timeout=_remaining(deadline)) != 0:
-                raise PairError(f"角色 {peer.role} 未正常退出")
+            expected = CRASH_EXIT if crash and peer is a else 0
+            if peer.process.wait(timeout=_remaining(deadline)) != expected:
+                raise PairError(f"角色 {peer.role} 退出状态不符")
             peer.expect(None, deadline)
             if (root / peer.role / "sentinel.txt").read_bytes() != peer.role.encode("ascii"):
                 raise PairError("角色私有哨兵被改写")
@@ -226,7 +244,9 @@ def main():
     if not WORKER.with_name("lifecycle").joinpath("check_pair.py").is_file():
         raise SystemExit("固定生命周期节点未就绪，不启动验证")
     _run_pair()
-    print("Windows 同会话双向竞争和正常释放验证通过")
+    print("同会话双向竞争和正常释放验证通过")
+    _run_pair(crash=True)
+    print("持锁进程异常终止、另一进程取得独占并写回重开验证通过")
 
 
 if __name__ == "__main__":

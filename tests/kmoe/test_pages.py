@@ -12,7 +12,7 @@ from kmdr.kmoe import _pages
 from kmdr.kmoe._pages import book_hash, parse_book, parse_followed, parse_search, parse_volumes
 from kmdr.kmoe.client import KmoeClient
 from kmdr.kmoe.errors import ResponseParseError, SiteRejected
-from kmdr.kmoe.models import BookInfo, VolInfo, VolumeType
+from kmdr.kmoe.models import BookInfo, IncompleteRows, VolInfo, VolumeType
 
 # 使用本地保存页面的 .author 及标签图标结构，替换标题、ID、资源和卷标识；
 # 补入 G1 旧降级测试中的 Kmoe.book、voldata 和关注列表形状，无真实会话或授权参数。
@@ -59,6 +59,32 @@ def test_protocol_keeps_original_book_link(link):
     assert details.url == link and details.author == "作者" and details.status == "更新中 12 月"
 
 
+@pytest.mark.parametrize("missing", [None, "作者", "更新", "状态", "坏行", "多个"])
+def test_followed_marks_partial_rows_without_changing_books(missing):
+    row = '<tr style="height:36px;"><td>1</td><td><a href="/c/b.htm">示例</a></td><td>作者</td><td>更新</td><td>状态</td></tr>'
+    if missing in ("坏行", "多个"):
+        row = FOLLOW_MISSING + row
+    if missing is not None:
+        row = row.replace("作者" if missing == "多个" else missing, " ")
+    books = parse_followed(f"<table>{FOLLOW_HEADER}{row}</table>")
+    assert isinstance(books, tuple) and isinstance(books, IncompleteRows) is (missing in ("坏行", "多个"))
+    (book,) = books
+    assert book.id == "b" and book.url == "/c/b.htm"
+    assert bool(book.author and book.status and book.last_update) is (missing in (None, "坏行"))
+    assert type(parse_followed(FOLLOW_HEADER)) is tuple
+
+
+@pytest.mark.parametrize("value", [None, "未知", False, -1, 1.5])
+def test_missing_page_count_is_distinct_from_real_zero(value):
+    row = list(ROW)
+    row[6] = value
+    volumes = parse_volumes({"voldata": [ROW, row]})
+    assert isinstance(volumes, IncompleteRows) and [volume.pages for volume in volumes] == [20, 0]
+    row[6] = "0"
+    clean = parse_volumes({"voldata": [ROW, row]})
+    assert type(clean) is tuple and clean == volumes
+
+
 def test_search_follow_details_and_volume_order_over_http():
     async def run():
         seen = []
@@ -99,7 +125,8 @@ def test_search_follow_details_and_volume_order_over_http():
             results = await client.search("中文/,", 2)
             assert (results.page, results.total_pages) == (2, 4)
             assert (results.books[0].name, results.books[0].tags) == ("示例&书", ("日語",))
-            assert (await client.followed(cookies=cookies))[0].url == original
+            books = await client.followed(cookies=cookies)
+            assert books[0].url == original and isinstance(books, IncompleteRows)
             with pytest.raises(SiteRejected) as restricted:
                 await client.book_details(original)
             assert restricted.value.code == "BOOK_RESTRICTED"
@@ -109,6 +136,7 @@ def test_search_follow_details_and_volume_order_over_http():
             assert result.volumes[0] == VolInfo("vol-id", "无", False, VolumeType.VOLUME, 1, "第一卷", 20, 10)
             assert [volume.vol_type for volume in result.volumes] == [VolumeType.VOLUME, VolumeType.SERIALIZED, VolumeType.EXTRA]
             assert result.volumes[1].index == 15 and result.volumes[-1].pages == 0 and result.volumes[-1].is_last
+            assert isinstance(result.volumes, IncompleteRows)
             assert seen == [
                 ("/l/%E4%B8%AD%E6%96%87%2F%2C,all,all,sortpoint,all,all,none/2.htm", None),
                 ("/myfollow.php", "account-b"),

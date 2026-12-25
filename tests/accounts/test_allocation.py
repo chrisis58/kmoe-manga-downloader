@@ -194,6 +194,44 @@ def test_each_selection_observes_members_order_activation_and_preserves_transact
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("rejected", [False, True])
+@pytest.mark.parametrize("outcome", ["failure", "missing", "success"])
+def test_resync_reports_per_volume_even_if_no_reservation_is_made(install, clock, rejected, outcome):
+    async def run():
+        site = install()
+        clock.value += 20
+        notices = []
+        async with api.KmdrEngine() as engine:
+            pool = await engine._context.pool()
+            member = pool.members()[0]
+            gateway = await engine._context.gateway("https://kxx.moe", api.ConnectionOptions())
+
+            async def execute():
+                async with pool.attempt(member, 1 if rejected else 201, gateway, 1, 1, warn=notices.append) as tx:
+                    if rejected:
+                        assert tx is not None
+                        await pool.exhausted(tx, gateway, warn=notices.append)
+                    else:
+                        assert (tx is None) == (outcome == "failure")
+
+            task = asyncio.create_task(execute())
+            call = await site.next()
+            if outcome == "failure":
+                call.response.set_exception(ResponseParseError("PROFILE_RESPONSE_INVALID", "虚构上游正文"))
+                expected = [api.Notice.REFRESH_FAILED]
+            elif outcome == "missing":
+                call.response.set_result(AccountProfile(None, 3, False, None, None, {"test-token": call.token}, "PROFILE_USER_TOTAL_MISSING"))
+                expected = [api.Notice.PROFILE_USER_TOTAL_MISSING]
+            else:
+                call.accept(220)
+                expected = []
+            await task
+            assert notices == expected and len(site.calls) == 1
+            assert pool.reserved(member) == 0 and not pool._running
+
+    asyncio.run(run())
+
+
 def test_attempt_rechecks_member_after_wait_and_uses_each_ratio(install):
     async def run():
         install(("A", "B"))

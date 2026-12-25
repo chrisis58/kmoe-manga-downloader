@@ -3,79 +3,30 @@
 import asyncio
 from argparse import Namespace
 from collections.abc import Awaitable
+from contextlib import nullcontext
 from typing import TypeVar
 
 from rich.console import Console
-from rich.prompt import Prompt
 
 from kmdr import __version__
 from kmdr import engine as api
 
 from .arguments import argument_parser, effective_download
 from .download import confirm_download, render_batch, summary_text
+from .management import _config, _password, _pool
 from .output import Terminal, error_text, literal
 from .picker import PICKERS, choose_book
 from .routes import ACCOUNT_MANAGER, AUTHENTICATOR, CATALOGERS, CONFIGURER, LISTERS
-from .tables import show_account, show_books, show_config, show_pool, show_preview
+from .tables import show_account, show_books, show_preview
 
 T = TypeVar("T")
 
 
-def _password(args: Namespace, terminal: Terminal) -> str:
-    if args.password is not None:
-        return args.password
-    terminal.require_input("请用 -p 指定密码")
-    return Prompt.ask("请输入密码", password=True, console=terminal.console)
-
-
-async def _config(args: Namespace, configurer: api.Configurer, terminal: Terminal) -> None:
-    # 保留 1.x 多操作的优先级，而不是按命令行出现顺序执行。
-    if args.base_url is not None:
-        result = await configurer.set_base_url(api.SetBaseUrlRequest(args.base_url))
-    elif args.clear is not None:
-        result = await configurer.clear(api.ClearRequest(args.clear))
-    elif args.unset is not None:
-        result = await configurer.unset(api.UnsetRequest(args.unset))
-    elif args.set:
-        pairs = []
-        for option in args.set:
-            key, separator, value = option.partition("=")
-            if not separator:
-                terminal.show("选项格式无效，应为 key=value，已忽略该项。", style="red")
-                continue
-            pairs.append((key.strip(), value.strip()))
-        result = await configurer.set_options(api.SetOptionsRequest(tuple(pairs)))
-    else:
-        show_config(terminal, await configurer.read())
-        return
-    terminal.show("配置已更新" if result.changed else "配置未变更", style="green" if result.changed else "yellow")
-    terminal.warnings(result.warnings)
-
-
-async def _pool(args: Namespace, manager: api.AccountManager, terminal: Terminal) -> None:
-    action = args.pool_command
-    if action == "list":
-        query = manager.refresh if args.refresh else manager.list
-        with terminal.busy("同步凭证池状态..." if args.refresh else "读取凭证池..."):
-            listing = await query(api.AccountListRequest(num_workers=args.num_workers))
-        show_pool(terminal, listing)
-        return
-    if action == "add":
-        request = api.AddAccountRequest(args.username, _password(args, terminal), args.order, args.note)
-        result = await manager.add(request)
-    elif action == "update":
-        result = await manager.update(api.UpdateAccountRequest(args.username, args.order, args.note))
-    elif action == "remove":
-        result = await manager.remove(api.AccountRequest(args.username))
-    elif action == "use":
-        result = await manager.use(api.AccountRequest(args.username))
-    else:
-        raise api.BusinessError(12)
-    if result.changed:
-        terminal.show({"add": "已添加账号", "remove": "已移除账号", "use": "已切换默认账号", "update": "已更新账号"}[action], style="green")
-    else:
-        terminal.show("账号已存在" if action == "add" else "账号不存在或无需变更", style="yellow")
-    terminal.warnings(result.warnings)
+def _auth_feedback(terminal: Terminal, result: api.AuthResult) -> None:
+    terminal.debug(
+        {api.Verification.ONLINE: "在线认证完成", api.Verification.CACHED: "复用本地凭证", api.Verification.DEGRADED: "预检降级"}[result.verification]
+    )
+    terminal.warnings(result.warnings + result.view.warnings)
 
 
 async def _prepare(auth: api.AuthProvider, query: Awaitable[T]) -> tuple[api.AuthResult, T]:
@@ -111,19 +62,42 @@ async def _stop(downloader: api.Downloader, batch_id: str) -> api.BatchResult:
     return await downloader.wait(batch_id)
 
 
+def _show_skip(terminal: Terminal, skipped: api.VolumeResult) -> None:
+    name = literal(skipped.filename or skipped.volume.name)
+    reason = {
+        api.SkipReason.EXISTS: "已经存在，已跳过",
+        api.SkipReason.DUPLICATE: "已有相同下载任务，已跳过",
+    }.get(skipped.skip_reason, "已跳过")
+    terminal.show(f"{name} {reason}", style="yellow")
+
+
 async def wait_batch(downloader: api.Downloader, batch_id: str, terminal: Terminal, *, show_progress: bool = True) -> api.BatchResult:
     """观察结束不等于取消；只有整个命令被中断时才显式整批取消并等待。"""
     try:
         shown = None
+        shown_warnings = set()
         if show_progress:
             try:
-                shown = await render_batch(downloader, batch_id, terminal.console, interactive=terminal.interactive)
+                shown = await render_batch(
+                    downloader, batch_id, terminal.console, interactive=terminal.interactive, verbose=terminal.verbose, shown_warnings=shown_warnings
+                )
             except Exception:
                 # 展示失败不应让命令提前退出引擎作用域，从而中止仍在进行的批次。
                 terminal.show("进度展示已停止，正在等待下载结果。")
         final = await downloader.wait(batch_id)
         if shown != final:
             terminal.show(summary_text(final.state, final.summary, final.first_failure))
+        individual = {warning for volume in final.volumes for warning in volume.warnings}
+        terminal.warnings(tuple(warning for warning in final.warnings if warning not in individual))
+        for volume in final.volumes:
+            # 入队后目标才出现的卷有自己的任务 ID；提交时已跳过的卷没有，不能重复提示。
+            if volume.state is api.VolumeState.SKIPPED and volume.task_id is not None:
+                _show_skip(terminal, volume)
+            if volume.cancelled_by_failure:
+                terminal.show(f"{literal(volume.volume.name)}：因同批失败取消")
+            for warning in volume.warnings:
+                if (volume.task_id, warning) not in shown_warnings:
+                    terminal.show(f"{literal(volume.volume.name)}：{warning.value}")
         return final
     except (asyncio.CancelledError, KeyboardInterrupt):
         stopping = asyncio.create_task(_stop(downloader, batch_id))
@@ -148,7 +122,11 @@ async def _download(args: Namespace, engine: api.KmdrEngine, terminal: Terminal)
     auth_request = api.AuthRequest(for_download=True, connection=connection)
     async with api.shared_auth(AUTHENTICATOR.get(args, engine), auth_request) as auth:
         result, details = await _prepare(auth, _details(args, engine, terminal, auth, connection))
-    terminal.warnings(result.warnings + result.view.warnings + details.warnings)
+    _auth_feedback(terminal, result)
+    terminal.debug(f"获取到 {len(details.volumes)} 卷")
+    terminal.warnings(tuple(w for w in details.warnings if w is not api.Notice.INCOMPLETE_METADATA))
+    if api.Notice.INCOMPLETE_METADATA in details.warnings:
+        terminal.show("警告：部分卷缺少有效页数，按 0 页显示，仍可下载。", style="yellow")
     selection = PICKERS.get(args).pick(args, details, terminal)
     options = api.DownloadOptions(
         dest=args.dest,
@@ -162,9 +140,18 @@ async def _download(args: Namespace, engine: api.KmdrEngine, terminal: Terminal)
         connection=connection,
     )
     downloader = DOWNLOADER.get(args, engine)
-    plan = await downloader.plan(result.account, details, selection, options)
+    with terminal.busy("同步凭证池状态...") if args.use_pool else nullcontext():
+        plan = await downloader.plan(result.account, details, selection, options)
+    view = plan.view
+    terminal.debug(
+        f"选择了 {len(view.selected)} 卷，待下载 {len(view.pending)} 卷；{view.strategy} · {view.format} · {'凭证池' if view.use_pool else '单账号'}"
+    )
+    if not view.selected:
+        terminal.show("没有可下载的卷。", style="blue")
     if args.explain:
         terminal.warnings(plan.view.warnings)
+        if view.check.insufficient and view.skipped:
+            terminal.show(f"额度检查按全部选中卷计算（{view.check.required_mb:.2f} MB），预计消耗仅计待下载卷。")
         show_preview(terminal, plan.view)
         return 0
     terminal.warnings(tuple(warning for warning in plan.view.warnings if warning is not api.Notice.INSUFFICIENT))
@@ -173,17 +160,15 @@ async def _download(args: Namespace, engine: api.KmdrEngine, terminal: Terminal)
     receipt = await downloader.submit(plan)
     # 回执会带回计划警告，终态又会汇总卷警告；只在最具体的位置显示一次。
     terminal.warnings(tuple(warning for warning in receipt.warnings if warning not in plan.view.warnings))
+    # 以提交时复查的结果为准。没有创建任务的卷不会出现在进度行里，只在这里提示一次。
+    for skipped in receipt.skipped:
+        _show_skip(terminal, skipped)
     if receipt.batch_id is None:
         terminal.show(summary_text(api.BatchState.SUCCEEDED, receipt.summary))
         return 0
+    if not terminal.rich and receipt.summary.selected > receipt.summary.skipped:
+        terminal.show(f"保存位置：{literal(view.target_path)}")
     final = await wait_batch(downloader, receipt.batch_id, terminal)
-    individual = {warning for volume in final.volumes for warning in volume.warnings}
-    terminal.warnings(tuple(warning for warning in final.warnings if warning not in individual))
-    for volume in final.volumes:
-        if volume.cancelled_by_failure:
-            terminal.show(f"{literal(volume.volume.name)}：因同批失败取消")
-        for warning in volume.warnings:
-            terminal.show(f"{literal(volume.volume.name)}：{warning.value}")
     if final.first_failure:
         if final.first_failure.hint or final.first_failure.diagnostic:
             terminal.show(error_text(final.first_failure))
@@ -192,7 +177,7 @@ async def _download(args: Namespace, engine: api.KmdrEngine, terminal: Terminal)
 
 
 async def run(args: Namespace, *, console: Console, engine_factory=api.KmdrEngine) -> int:
-    terminal = Terminal(console, args.mode == "interactive")
+    terminal = Terminal(console, args.mode == "interactive", args.verbose)
     if args.command is None:
         argument_parser().print_help()
         return 0
@@ -201,17 +186,18 @@ async def run(args: Namespace, *, console: Console, engine_factory=api.KmdrEngin
         return 0
     if args.command == "profile":
         args = Namespace(**{**vars(args), "command": "pool"})
-    if args.verbose:
-        terminal.show(f"kmdr {__version__} · {args.command}")
+    terminal.debug(f"kmdr {__version__} · {args.command}")
     startup = {"num_workers": args.num_workers} if args.command == "download" and args.num_workers is not None else {}
     async with engine_factory(**startup) as engine:
         if args.command == "login":
             request = api.AuthRequest(args.username, _password(args, terminal))
-            result = await AUTHENTICATOR.get(args, engine).authenticate(request)
+            with terminal.busy("正在连接站点并登录..."):
+                result = await AUTHENTICATOR.get(args, engine).authenticate(request)
             show_account(terminal, result.view)
-            terminal.warnings(result.warnings + result.view.warnings)
+            _auth_feedback(terminal, result)
         elif args.command == "status":
-            view = await ACCOUNT_MANAGER.get(args, engine).status(api.StatusRequest(api.ConnectionOptions(proxy=args.proxy)))
+            with terminal.busy("正在查询账号状态和额度..."):
+                view = await ACCOUNT_MANAGER.get(args, engine).status(api.StatusRequest(api.ConnectionOptions(proxy=args.proxy)))
             show_account(terminal, view)
             terminal.warnings(view.warnings)
         elif args.command == "config":
@@ -223,7 +209,9 @@ async def run(args: Namespace, *, console: Console, engine_factory=api.KmdrEngin
             async with api.shared_auth(AUTHENTICATOR.get(args, engine), api.AuthRequest()) as auth:
                 with terminal.busy("正在搜索..."):
                     result, page = await _prepare(auth, cataloger.catalog(api.CatalogRequest(args.keyword, args.page), auth))
-            terminal.warnings(result.warnings + result.view.warnings + page.warnings)
+            _auth_feedback(terminal, result)
+            terminal.debug(f"搜索完成，本页获取到 {page.count} 本漫画")
+            terminal.warnings(page.warnings)
             show_books(terminal, page, keyword=args.keyword)
         elif args.command == "download":
             return await _download(args, engine, terminal)

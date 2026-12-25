@@ -64,13 +64,18 @@ def parse_account(html: str, cookies: dict[str, str]) -> AccountProfile:
     is_vip = int(variables.get("is_vip", 0)) > 0 or (vip is not None and not re.search(r"display\s*:\s*none\b", vip.get("style", ""), re.I))
     text = page.get_text(separator=" ", strip=True)
     ordinary = _allowance(text, _ORDINARY)
-    missing_total = ordinary is None and not re.search(rf"{_ORDINARY[1]}\s*:\s*[0-9.]+\s*M", text)
+    vip_allowance = _allowance(text, _VIP) if is_vip else None
+    diagnostic = None
+    if ordinary is None and not re.search(rf"{_ORDINARY[1]}\s*:\s*[0-9.]+\s*M", text):
+        diagnostic = "PROFILE_USER_TOTAL_MISSING"
+    elif ordinary is None or (is_vip and vip_allowance is None):
+        diagnostic = "PROFILE_QUOTA_INCOMPLETE"
     return AccountProfile(
         (nickname.get_text(strip=True).replace("\xa0", "") or None) if nickname else None,
         int(variables.get("user_level", 0)),
         is_vip,
         ordinary,
-        _allowance(text, _VIP) if is_vip else None,
+        vip_allowance,
         MappingProxyType(cookies),
-        "PROFILE_USER_TOTAL_MISSING" if missing_total else None,
+        diagnostic,
     )

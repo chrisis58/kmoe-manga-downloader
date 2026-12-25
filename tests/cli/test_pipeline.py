@@ -96,6 +96,7 @@ def test_choose_after_config_then_submit_exact_plan_and_wait(invoke, monkeypatch
     worker.submit.assert_awaited_once_with(issued)
     assert events == ["watch", "wait"] and status == 0
     assert text.count("完成 1") == 1 and "fixture-secret" not in text and "{b.id}" not in text
+    assert "在线认证完成" in text and "获取到 2 卷" in text and "选择了 1 卷" in text and "保存位置：target" in text
 
 
 def test_interactive_and_index_preview_reuse_details(invoke, monkeypatch):
@@ -220,8 +221,30 @@ def test_real_cached_pipeline_with_existing_target(isolated_config, tmp_path, mo
     assert ("凭证池" if pool else "当前账号") in preview
     assert ("direct" if method == 2 else "refer") in preview
     assert execute(argv) == 0
-    assert "跳过 1" in capsys.readouterr().out
+    text = capsys.readouterr().out
+    assert "跳过 1" in text and text.count(f"{target.name} 已经存在，已跳过") == 1
     assert details.await_count == 2 and target.read_bytes() == b"existing" and isolated_config.read_bytes() == raw
+
+
+def test_duplicate_submission_does_not_claim_file_exists(invoke):
+    volume = replace(VOLUMES[1], name="[red]卷20\x1b[2J")
+    skip = api.VolumeResult(volume, api.VolumeState.SKIPPED, skip_reason=api.SkipReason.DUPLICATE, original_task_id="private-id")
+    counts = api.BatchSummary(1, skipped=1)
+    result = api.BatchResult("b", api.BatchState.SUCCEEDED, (skip,), counts)
+    snapshot = api.BatchSnapshot("b", result.state, counts, skipped=(skip,), result=result)
+
+    async def watch(batch_id):
+        yield snapshot
+
+    worker = SimpleNamespace(
+        plan=AsyncMock(return_value=plan()),
+        submit=AsyncMock(return_value=api.SubmissionResult(snapshot)),
+        watch=watch,
+        wait=AsyncMock(return_value=result),
+    )
+    status, text, _ = asyncio.run(invoke(ARGS, components(api.ReferViaDownloader, worker), tty=True))
+    assert status == 0 and text.count("已有相同下载任务，已跳过") == 1 and "[red]卷20" in text
+    assert all(value not in text for value in ("已经存在", "private-id", "\x1b[2J"))
 
 
 def test_interactive_and_argument_paths_issue_same_real_plan(isolated_config, monkeypatch, capsys):
@@ -250,9 +273,22 @@ def test_interactive_and_argument_paths_issue_same_real_plan(isolated_config, mo
     assert plans == [("20",), ("20",)] and listing.await_count == 2
     followed.assert_awaited_once()
     assert execute(["--fast-auth", "download", "-l", BOOK.url, "-v", "99"]) == 0
-    assert plans[-1] == () and "选中 0，完成 0，跳过 0，失败 0，取消 0" in capsys.readouterr().out
+    text = capsys.readouterr().out
+    assert plans[-1] == () and "选中 0，完成 0，跳过 0，失败 0，取消 0" in text
+    assert text.count("没有可下载的卷。") == 1
     assert execute(["--fast-auth", "download", "-l", BOOK.url, "-v", "3-1"]) == 12
+    assert "起始卷号必须小于或等于结束卷号" in capsys.readouterr().out
     assert len(plans) == 3
+
+
+def test_log_preview_missing_pages_and_different_quota_bases(invoke):
+    view = replace(plan().view, selected=VOLUMES, skipped=VOLUMES[:1], check=api.QuotaCheck(8, 6), warnings=(api.Notice.INSUFFICIENT,))
+    parts = components(api.ReferViaDownloader, SimpleNamespace(plan=AsyncMock(return_value=api.DownloadPlan(view))))
+    parts[api.DefaultLister].list.return_value = replace(DETAILS, warnings=(api.Notice.INCOMPLETE_METADATA,))
+    code, text, _ = asyncio.run(invoke(["--mode", "log", *ARGS, "--explain"], parts))
+    assert code == 0 and "DEBUG:" not in text and "缺少有效页数" in text
+    assert "待下载：卷20（4.00 MB）" in text and "全部选中卷计算（8.00 MB）" in text
+    assert "预计消耗：4.00 MB" in text and "可用额度：6.00 MB" in text
 
 
 @pytest.mark.parametrize("display", ["none", "normal", "early", "error"])

@@ -196,6 +196,44 @@ def test_public_shapes_reject_hidden_mutable_data(expose):
     assert "private-" not in repr((str(caught.value), caught.value, vars(caught.value)))
 
 
+def test_transfer_feedback_is_an_immutable_extension_of_the_original_snapshot():
+    task = api.VolumeTaskSnapshot("task", "batch", sample_details().volumes[0], api.VolumeState.RUNNING, "downloading", 10, None, None, "卷.epub")
+    assert (task.completed_parts, task.retry_count, task.retries_left, task.fell_back, task.notices) == ((), 0, None, False, ())
+    parts = [3, 1, 3, 2]
+    notices = [api.Notice.ACCOUNT_EXPIRED, api.Notice.QUOTA_REJECTED, api.Notice.ACCOUNT_EXPIRED]
+    updated = replace(task, completed_parts=parts, retry_count=2, retries_left=0, fell_back=True, notices=notices)
+    parts.clear()
+    notices.clear()
+    assert updated.completed_parts == (3, 1, 2)
+    assert updated.notices == (api.Notice.ACCOUNT_EXPIRED, api.Notice.QUOTA_REJECTED)
+    assert updated.retry_count == 2 and updated.retries_left == 0 and updated.fell_back
+    with pytest.raises(FrozenInstanceError):
+        updated.retry_count = 3
+    check_public(updated)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"completed_parts": [True]},
+        {"completed_parts": [0]},
+        {"completed_parts": [101]},
+        {"completed_parts": [{"secret-part": 1}]},
+        {"retry_count": False},
+        {"retry_count": -1},
+        {"retries_left": "secret-response"},
+        {"retries_left": -1},
+        {"fell_back": 1},
+        {"notices": ["secret-message"]},
+        {"notices": [RuntimeError("secret-response")]},
+    ],
+)
+def test_transfer_feedback_rejects_invalid_numbers_and_untrusted_messages(changes):
+    with pytest.raises((ValueError, TypeError)) as error:
+        api.VolumeTaskSnapshot("t", "b", sample_details().volumes[0], api.VolumeState.RUNNING, "downloading", **changes)
+    assert "secret-" not in repr(error.value)
+
+
 def test_public_quota_and_book_values_stay_detached_after_serialization():
     raw = mutable_credential("private-demo")
     account = account_view(raw)

@@ -9,7 +9,7 @@ from .._scheduling.execution import ExecutionContext, VolumeTask
 from .._site import mirrors
 from .._transfer.files import _file_io
 from ..errors import BusinessError
-from ..views import VolumeResult
+from ..views import Notice, VolumeResult
 from .planning import PlannedDownloader
 from .single import SingleDownloader, skipped
 
@@ -38,7 +38,9 @@ class FailoverDownloader(PlannedDownloader):
         delegate = self._context.get(self.delegate)
         try:
             for ref in pool.candidates(context.account):
-                async with pool.attempt(ref, task.volume.size or 0.0, gateway, parameters.num_workers, task.options.per_cred_ratio) as tx:
+                async with pool.attempt(
+                    ref, task.volume.size or 0.0, gateway, parameters.num_workers, task.options.per_cred_ratio, warn=context.warn
+                ) as tx:
                     if tx is None:
                         continue
                     attempt = replace(context, account=tx.account, confirm_usage=tx.commit, site=site, sent=tx.sent)
@@ -46,8 +48,11 @@ class FailoverDownloader(PlannedDownloader):
                         result = await delegate._download_volume(task, attempt)
                     except BusinessError as error:
                         if error.code == 22:
-                            await pool.exhausted(tx, gateway)
-                        elif error.code != 21:  # 委托已按实际发送的身份处理失效。
+                            context.warn(Notice.QUOTA_REJECTED)
+                            await pool.exhausted(tx, gateway, warn=context.warn)
+                        elif error.code == 21:  # 委托已按实际发送的身份处理失效。
+                            context.warn(Notice.ACCOUNT_EXPIRED)
+                        else:
                             raise
                         continue
                     break

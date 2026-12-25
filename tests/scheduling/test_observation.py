@@ -169,6 +169,83 @@ def test_observers_have_independent_clocks_and_terminal_bypasses_interval(scenar
     asyncio.run(asyncio.wait_for(check(), 20))
 
 
+def test_feedback_coalesces_without_replaying_events_or_losing_notices(scenario):
+    async def check():
+        entered, release = asyncio.Event(), asyncio.Event()
+        contexts = []
+
+        async def run(task, context):
+            contexts.append(context)
+            context.report("downloading", 10, 40)
+            entered.set()
+            await release.wait()
+
+        async with scenario(run) as scope:
+            d = scope.first
+            bid = (await d.submit(await scope.plan("a"))).batch_id
+            await entered.wait()
+            (context,) = contexts
+            slow = d.watch(bid, min_interval=3600)
+            fast = d.watch(bid, min_interval=0)
+            first = await slow.__anext__()
+            assert first == await fast.__anext__()
+            (task,) = first.tasks
+            waiting = asyncio.create_task(fast.__anext__())
+            await asyncio.sleep(0)
+            context.warn(api.Notice.ACCOUNT_EXPIRED)
+            current = await waiting
+            assert current.tasks[0].notices == (api.Notice.ACCOUNT_EXPIRED,)
+            assert not task.notices and not current.tasks[0].result
+
+            waiting = asyncio.create_task(fast.__anext__())
+            await asyncio.sleep(0)
+            context.warn(api.Notice.ACCOUNT_EXPIRED)
+            context.warn(RuntimeError("fixture-private"))
+            for invalid in (("part", True), ("part", 0), ("part", 101), ("retry", -1), ("retry", False), ("fallback", 1), ("fixture-private", 1)):
+                context.feedback(*invalid)
+            await asyncio.sleep(0)
+            assert not waiting.done() and current == d.get_batch(bid)
+
+            for number in (3, 1, 3, 2):
+                context.feedback("part", number)
+            for remaining in (1, 1, 0):
+                context.feedback("retry", remaining)
+            context.feedback("fallback", 0)
+            context.warn(api.Notice.QUOTA_REJECTED)
+            notices = (api.Notice.ACCOUNT_EXPIRED, api.Notice.QUOTA_REJECTED)
+            merged = await waiting
+            (snapshot,) = merged.tasks
+            assert snapshot == d.get_task(task.task_id)
+            assert snapshot.completed_parts == (3, 1, 2) and snapshot.fell_back
+            assert (snapshot.retry_count, snapshot.retries_left, snapshot.notices) == (3, 0, notices)
+            assert (snapshot.phase, snapshot.completed_bytes, snapshot.total_bytes) == ("downloading", 10, 40)
+            assert "fixture-private" not in repr(merged)
+
+            # 读者暂停期间只保留一个计数和最后的剩余次数，重复的分片与警告不增长。
+            for _ in range(500):
+                context.feedback("part", 2)
+                context.feedback("fallback", 0)
+                context.feedback("retry", 2)
+                context.warn(api.Notice.QUOTA_REJECTED)
+            last = await fast.__anext__()
+            (latest,) = last.tasks
+            assert latest.retry_count == 503 and latest.retries_left == 2
+            assert latest.completed_parts == (3, 1, 2) and latest.notices == notices
+            assert snapshot.retry_count == 3
+            release.set()
+            result = await d.wait(bid)
+            final = d.get_batch(bid)
+            assert final.tasks[0].notices == result.volumes[0].warnings == result.warnings == notices
+            assert final.tasks[0].completed_parts == latest.completed_parts and final.tasks[0].retry_count == 503
+            context.feedback("part", 4)
+            context.feedback("retry", 0)
+            context.warn(api.Notice.SAVE_FAILED)
+            assert d.get_batch(bid) == final
+            assert [s async for s in slow] == [s async for s in fast] == [final]
+
+    asyncio.run(asyncio.wait_for(check(), 10))
+
+
 def test_started_wait_and_watch_survive_eviction_and_close(scenario):
     async def check():
         busy = asyncio.Event()

@@ -173,7 +173,7 @@ class KmoeClient:
             return parse_search(await _text(response, "SEARCH_TEXT_INVALID"), page)
 
     async def followed(self, *, cookies: Mapping[str, str]) -> tuple[BookInfo, ...]:
-        """读取关注书目，保留有可用书页链接的条目。"""
+        """读取关注书目。跳过损坏条目时返回 models.IncompleteRows 元组，缺失的附加资料保留为空。"""
         async with self._response("GET", self._base.with_path("/myfollow.php"), cookies=cookies, login_redirect=True) as response:
             return parse_followed(await _text(response, "FOLLOW_TEXT_INVALID"))
 
@@ -182,6 +182,7 @@ class KmoeClient:
 
         原链接是站点协议数据，不是可公开地址的保证。内容被屏蔽时，调用方可用本次认证显式重试。
         显式 Cookie（含空映射）在请求前复制并用于两跳；仅 None 允许使用本次书页发放的 Cookie。
+        页数解析失败时以零代替，volumes 元组标为 models.IncompleteRows。
         """
         route = f"/c/{book_id(url)}.htm"
         sent = None if cookies is None else dict(cookies)

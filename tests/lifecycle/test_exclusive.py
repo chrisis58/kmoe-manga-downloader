@@ -109,10 +109,19 @@ def test_windows_alias_before_first_file_creation(isolated_target, monkeypatch, 
 
 @pytest.mark.skipif(os.name != "nt", reason="仅检查本机 Win32 扩展路径")
 @pytest.mark.parametrize("suffix", [".", " "], ids=["dot", "space"])
-def test_extended_literal_filename_is_not_trimmed(isolated_target, monkeypatch, suffix):
+@pytest.mark.parametrize("strip_parent_prefix", [False, True], ids=["native", "legacy-resolve"])
+def test_extended_literal_filename_is_not_trimmed(isolated_target, monkeypatch, suffix, strip_parent_prefix):
     literal = Path("\\\\?\\" + str(isolated_target) + suffix)
     isolated_target.write_bytes(b"{}")
     assert isolated_target.samefile(isolated_target.with_name(".kmdr" + suffix)) and not literal.exists()
+    if strip_parent_prefix:
+        resolve = Path.resolve
+
+        def legacy_resolve(path, **kwargs):
+            resolved = resolve(path, **kwargs)
+            return Path(str(resolved).removeprefix("\\\\?\\")) if path == literal.parent else resolved
+
+        monkeypatch.setattr(Path, "resolve", legacy_resolve)
 
     async def exercise():
         async with api.KmdrEngine():
@@ -120,6 +129,7 @@ def test_extended_literal_filename_is_not_trimmed(isolated_target, monkeypatch, 
             async with api.KmdrEngine() as independent:
                 target = independent._context.target
                 assert target.path.name == ".kmdr" + suffix
+                assert target.path.drive.startswith("\\\\?\\")
                 assert _exclusive._key(target.path) != _exclusive._key(isolated_target)
                 await _busy()
         assert isolated_target.read_bytes() == b"{}" and not literal.exists()

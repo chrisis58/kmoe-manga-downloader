@@ -54,6 +54,69 @@ class Response:
             yield chunk
 
 
+@pytest.mark.parametrize("span", [None, "invalid", "bytes 0-1/4", "bytes 2-2/4", "bytes 2-3/5"])
+def test_displaced_part_does_not_overwrite_resume_or_publish(tmp_path, span):
+    part = tmp_path / "v.mp.001.downloading"
+    part.write_bytes(b"ab")
+    site, callback, feedback = Mock(), Mock(), Mock()
+    site.get.side_effect = [Response(headers={"Content-Range": "bytes 0-0/4"}), Response(b"xx", headers={"content-range": span} if span else {})]
+    with pytest.raises(transfer.BusinessError) as failed:
+        asyncio.run(_download(site, tmp_path, multipart=True, retry_times=0, callback=callback, feedback=feedback))
+    assert failed.value.info.diagnostic == "PART_REQUEST_FAILED" and site.get.call_args.kwargs["headers"]["Range"] == "bytes=2-3"
+    assert part.read_bytes() == b"ab" and not (tmp_path / "v").exists()
+    callback.assert_not_called()
+    feedback.assert_not_called()
+
+
+@pytest.mark.parametrize("retry", [0, 1])
+@pytest.mark.parametrize("failure", ["extra", "close"])
+def test_full_length_failed_part_is_not_reused_as_success(tmp_path, monkeypatch, retry, failure):
+    monkeypatch.setattr(transfer.asyncio, "sleep", AsyncMock())
+    part = tmp_path / "v.mp.001.downloading"
+    part.write_bytes(b"ab")
+    site, callback = Mock(), Mock()
+    feedback = []
+    if failure == "close":
+        original = transfer.aiofiles.open
+
+        async def open_file(*args, **kwargs):
+            handle = await original(*args, **kwargs)
+            if site.get.call_count == 2:
+                close = handle.close
+
+                async def fail_close():
+                    await close()
+                    raise OSError("fixture-close")
+
+                handle.close = fail_close
+            return handle
+
+        monkeypatch.setattr(transfer.aiofiles, "open", open_file)
+
+    def serve(url, **kwargs):
+        if kwargs["headers"]["Range"] == "bytes=0-0":
+            return Response(headers={"Content-Range": "bytes 0-0/4"})
+        assert kwargs["headers"]["Range"] == "bytes=2-3" and part.read_bytes() == b"ab"
+        if site.get.call_count == 2:
+            return Response(b"xx", b"!" if failure == "extra" else b"", headers={"Content-Range": "bytes 2-3/4"})
+        return Response(b"cd", headers={"Content-Range": "bytes 2-3/*"})
+
+    site.get.side_effect = serve
+
+    def run():
+        asyncio.run(_download(site, tmp_path, multipart=True, retry_times=retry, callback=callback, feedback=lambda *args: feedback.append(args)))
+
+    if not retry:
+        with pytest.raises(transfer.BusinessError):
+            run()
+        assert not feedback and part.read_bytes() == b"ab" and not (tmp_path / "v").exists()
+        callback.assert_not_called()
+    run()
+    assert feedback == ([("retry", 1)] if retry else []) + [("part", 1)]
+    assert (tmp_path / "v").read_bytes() == b"abcd" and not part.exists()
+    callback.assert_called_once_with()
+
+
 def test_example():
     assert asyncio.run(main()).result is None
 
@@ -134,9 +197,9 @@ def test_parts(tmp_path, monkeypatch, fallback):
 
         responses = {
             "bytes=0-0": Response(headers={"Content-Range": "bytes 0-0/8"}),
-            "bytes=1-3": First(),
-            "bytes=4-7": Second(),
-            "bytes=2-3": Response(b"cd"),
+            "bytes=1-3": First(headers={"Content-Range": "bytes 1-3/8"}),
+            "bytes=4-7": Second(headers={"Content-Range": "bytes 4-7/8"}),
+            "bytes=2-3": Response(b"cd", headers={"Content-Range": "bytes 2-3/8"}),
             None: Response(b"abcdefgh", status=200, headers={"content-length": "8"}),
         }
         site = Mock()
@@ -656,8 +719,8 @@ def test_io_barrier(tmp_path, monkeypatch, cancel, operation):
 
         responses = {
             "bytes=0-0": Response(headers={"Content-Range": "bytes 0-0/8"}),
-            "bytes=0-3": First(),
-            "bytes=4-7": Response(b"efgh"),
+            "bytes=0-3": First(headers={"Content-Range": "bytes 0-3/8"}),
+            "bytes=4-7": Response(b"efgh", headers={"Content-Range": "bytes 4-7/8"}),
             None: Response(b"abcdefgh", status=200),
         }
         site.get.side_effect = lambda *args, **kwargs: responses[kwargs["headers"].get("Range")]

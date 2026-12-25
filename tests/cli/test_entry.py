@@ -1,6 +1,8 @@
 import argparse
 import asyncio
+import io
 import json
+import re
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -162,3 +164,41 @@ def test_unexpected_exception_never_prints_request_or_traceback(monkeypatch, cap
     assert execute(["-v", "login", "-u", ACCOUNT, "-p", "fixture-other"]) == 50
     out, err = capsys.readouterr()
     assert "[50]" in out and not err and "fixture-" not in out and "Traceback" not in out
+
+
+@pytest.mark.parametrize("mode", [[], ["--mode", "log"]])
+@pytest.mark.parametrize("failed", [True, False])
+def test_redirected_utf8_lifecycle_keeps_long_lines_and_original_stream(monkeypatch, mode, failed):
+    from kmdr.frontend.terminal.output import Terminal
+
+    name = "[Kmoe][" + "虚构书名" * 30 + "][第20卷🍎].epub"
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="gbk", errors="strict")
+
+    async def report(args, *, console):
+        Terminal(console, args.mode == "interactive").show(f"{name} 已经存在，已跳过")
+        if failed:
+            raise api.BusinessError(21)
+        return 0
+
+    monkeypatch.setattr(commands, "run", report)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", stream)
+        patch.setenv("FORCE_COLOR", "1")
+        assert execute([*mode, "download"]) == (21 if failed else 0)
+        assert sys.stdout is stream and stream.encoding == "gbk" and not stream.closed
+    lines = raw.getvalue().decode("utf-8").splitlines()
+    assert all(re.match(r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] ", line) for line in lines)
+    assert "[Lifecycle:Start]" in lines[0] and "[Lifecycle:End]" in lines[-1]
+    assert f"{name} 已经存在，已跳过" in lines[1]
+    assert len(lines) == (4 if failed else 3)
+    if failed:
+        assert "[21]" in lines[2]
+
+
+def test_invalid_method_names_option_without_echoing_bad_value(capsys):
+    with pytest.raises(SystemExit) as error:
+        execute(["download", "-m", "fixture-secret"])
+    out, err = capsys.readouterr()
+    assert error.value.code == 2 and not out
+    assert "请检查 -m/--method" in err and "Refer" in err and "fixture-secret" not in err

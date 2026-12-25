@@ -45,6 +45,9 @@ _DIAGNOSTICS = {
     41: {"num_workers", "queue_size", "history_limit", "retry", "format", "dest", "proxy", "callback", "selection", "min_interval"},
     51: {"FILE_REQUEST_FAILED", "PART_REQUEST_FAILED", "PART_SIZE_MISMATCH", "FILE_IO_FAILED"},
     53: {
+        "SEARCH_TEXT_INVALID",
+        "SEARCH_RESPONSE_INVALID",
+        "SEARCH_BOOK_NAME_MISSING",
         "FOLLOW_TEXT_INVALID",
         "FOLLOW_ROWS_MISSING",
         "FOLLOW_NAME_CELL_INVALID",

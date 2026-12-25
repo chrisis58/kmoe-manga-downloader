@@ -24,8 +24,14 @@ class DefaultConfigurer(Configurer):
             # 沿用顺序校验：只提交出错前的有效前缀，不继续应用后面的输入。
             if accepted:
                 result = await config.update_options(accepted)
+                names = "、".join(accepted)
                 if Notice.SAVE_FAILED in result.warnings:
-                    error.hint = "此前有效的选项保存失败，已保留在内存中，请重试。"
+                    prefix = f"此前有效的选项首次保存失败：{names}。退出时可能重试，请核对最终配置"
+                elif result.changed:
+                    prefix = f"此前有效的选项已保存：{names}"
+                else:
+                    prefix = f"此前有效的选项未变更：{names}"
+                error.hint = f"{prefix}。出错项和后续选项未应用。{error.hint or ''}"
             raise
         return await config.update_options(accepted)
 

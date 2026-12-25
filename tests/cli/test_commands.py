@@ -144,7 +144,15 @@ def test_config_first_matching_operation_only(invoke, args, operation, value):
 def test_noninteractive_incomplete_input_is_43(invoke, argv, log, monkeypatch):
     monkeypatch.setattr(download, "_stdin_is_interactive", lambda: True)
     monkeypatch.setattr(Prompt, "ask", lambda *a, **k: pytest.fail("不允许提问"))
-    components = {api.DefaultConfigurer: SimpleNamespace(read=AsyncMock(return_value=api.ConfigView(SITE))), api.DefaultAccountManager: object()}
+    add = AsyncMock(side_effect=api.BusinessError(43))
+    components = {
+        api.DefaultConfigurer: SimpleNamespace(read=AsyncMock(return_value=api.ConfigView(SITE))),
+        api.DefaultAccountManager: SimpleNamespace(add=add),
+    }
     with pytest.raises(api.BusinessError) as failure:
         asyncio.run(invoke(["--mode", "log", *argv] if log else argv, components, tty=log))
     assert failure.value.code == 43
+    if argv[0] == "pool":
+        add.assert_awaited_once_with(api.AddAccountRequest(ACCOUNT, None))
+    else:
+        add.assert_not_awaited()

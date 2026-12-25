@@ -1,9 +1,12 @@
 """用内存站点控制每份真实增强网关请求的响应顺序；不替换验证、缓存或存储。"""
 
 import asyncio
+import gc
 import json
 import threading
 import time
+import weakref
+from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 
 import pytest
@@ -120,6 +123,88 @@ def _status(engine):
 
 def _authenticate(engine, **kwargs):
     return asyncio.create_task(engine.get(api.DefaultAuthenticator).authenticate(api.AuthRequest(**kwargs)))
+
+
+def test_each_completed_member_notifies_only_its_own_caller_before_final_summary(station):
+    async def run():
+        site = station(extra=True)
+        observed = []
+        updated = asyncio.Event()
+
+        def display(view):
+            observed.append(view)
+            updated.set()
+            raise RuntimeError("展示失败不应影响刷新")
+
+        async with api.KmdrEngine() as engine:
+            manager = engine.get(api.DefaultAccountManager)
+            request = api.AccountListRequest(2, on_refresh=display)
+            assert "display" not in repr(request)
+            assert len((await manager.list(request)).accounts) == 2 and not observed and not site.calls
+            listing = asyncio.create_task(manager.refresh(request))
+            calls = {call.token: call for call in (await site.next(), await site.next())}
+            other = []
+            cancelled = asyncio.create_task(manager.refresh(api.AccountListRequest(2, on_refresh=other.append)))
+            await site.entered(4)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            calls["second"].response.set_exception(ResponseParseError("PROFILE_RESPONSE_INVALID", "虚构解析失败"))
+            await asyncio.wait_for(updated.wait(), 3)
+            assert not listing.done() and len(observed) == 1 and type(observed[0]) is api.AccountView
+            assert observed[0].username == "second" and observed[0].warnings == (api.Notice.REFRESH_FAILED,)
+            with pytest.raises(FrozenInstanceError):
+                observed[0].status = "modified"
+            calls["fake-only"].accept(55)
+            result = await listing
+            assert not other and observed == list(reversed(result.accounts)) and len(site.calls) == 2
+            assert not result.warnings and "fake-only" not in repr(observed) and "虚构解析失败" not in repr(observed)
+            callback = weakref.ref(display)
+            del display, request
+            gc.collect()  # 排除异常回溯中的临时引用；引擎仍然活跃，不能持有这个回调。
+            assert callback() is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("diagnostic", "expected"),
+    [
+        (None, ()),
+        ("PROFILE_USER_TOTAL_MISSING", (api.Notice.PROFILE_USER_TOTAL_MISSING,)),
+        ("PROFILE_QUOTA_INCOMPLETE", (api.Notice.INCOMPLETE_METADATA,)),
+        ("private-upstream-marker", ()),
+    ],
+)
+def test_profile_diagnostics_survive_pool_add_and_refresh_without_inference(station, diagnostic, expected):
+    async def run():
+        site = station()
+        async with api.KmdrEngine() as engine:
+            manager = engine.get(api.DefaultAccountManager)
+            assert not (await manager.add(api.AddAccountRequest("fixture-user", None))).changed
+            with pytest.raises(api.BusinessError) as missing:
+                await manager.add(api.AddAccountRequest("new-member", None))
+            assert missing.value.code == 43 and not site.events
+
+            def resolve(call):
+                call.response.set_result(AccountProfile(None, 3, False, None, None, {"test-token": call.token}, diagnostic))
+
+            adding = asyncio.create_task(manager.add(api.AddAccountRequest("new-member", "fixture-password")))
+            resolve(await site.next())
+            added = await adding
+            assert added.changed and added.warnings == expected
+            updates = []
+            refreshing = asyncio.create_task(manager.refresh(api.AccountListRequest(1, on_refresh=updates.append)))
+            (await site.next()).accept(0)  # 普通非 VIP 账号，不缺资料，余额为零不是解析失败。
+            resolve(await site.next())
+            result = await refreshing
+            assert tuple(updates) == result.accounts and not result.warnings
+            ordinary, unknown = result.accounts
+            assert ordinary.available_mb == 0 and not ordinary.warnings
+            assert unknown.available_mb is None and unknown.warnings == expected
+            assert "private-upstream-marker" not in repr((result, updates, added)) and len(site.calls) == 3
+
+    asyncio.run(run())
 
 
 def test_shared_online_refresh_survives_waiter_cancellation_and_allows_cached_reads(station, target):

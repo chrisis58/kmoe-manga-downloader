@@ -31,7 +31,10 @@ def test_malformed_final_message_is_not_clean_eof():
         peer.expect(None, time.monotonic() + 10)
 
 
-@pytest.mark.parametrize(("platform", "args", "optimize"), [("linux", [], 0), ("win32", ["--root=elsewhere"], 0), ("win32", [], 1)])
+@pytest.mark.parametrize(
+    ("platform", "args", "optimize"),
+    [("unknown", [], 0), ("linux", ["--root=elsewhere"], 0), ("linux", [], 1), ("win32", ["--root=elsewhere"], 0), ("win32", [], 1)],
+)
 def test_entry_rejects_platform_arguments_and_optimization(monkeypatch, platform, args, optimize):
     monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(sys, "argv", ["offline_pair", *args])
@@ -91,6 +94,20 @@ def test_restart_not_accepted_after_holder_process_exit():
         pair._scenario(a, b, time.monotonic() + 10)
     assert a.process.stdin.getvalue() == b"hold\nrelease\n"
     assert b.process.stdin.getvalue() == b"busy\nprivate\n"
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, pair.CRASH_EXIT])
+def test_only_expected_crash_allows_reopen(exit_code):
+    a = SimpleNamespace(process=SimpleNamespace(stdin=BytesIO(), wait=Mock(return_value=exit_code)), expect=Mock())
+    b = SimpleNamespace(process=SimpleNamespace(stdin=BytesIO()), expect=Mock())
+    if exit_code == pair.CRASH_EXIT:
+        pair._scenario(a, b, time.monotonic() + 10, crash=True)
+        assert b.process.stdin.getvalue() == b"busy\nprivate\nreopen\nstop\n"
+    else:
+        with pytest.raises(pair.PairError, match="异常退出"):
+            pair._scenario(a, b, time.monotonic() + 10, crash=True)
+        assert b.process.stdin.getvalue() == b"busy\nprivate\n"
+    assert a.process.stdin.getvalue() == b"hold\ncrash\n"
 
 
 def test_expired_deadline_is_reported_without_retry():

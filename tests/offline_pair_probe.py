@@ -1,4 +1,4 @@
-"""Windows 设施自测：python -B -m tests.offline_pair_probe（无参数，不导入应用）。"""
+"""Windows/Linux 设施自测：python -B -m tests.offline_pair_probe（无参数，不导入应用）。"""
 
 from tests.offline_pair import _require_entry, _run_pair
 

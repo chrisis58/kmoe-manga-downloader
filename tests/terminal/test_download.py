@@ -116,12 +116,35 @@ def test_rich_renders_each_snapshot_once(monkeypatch, first_is_final):
 
 
 def test_rich_first_snapshot_all_skipped():
-    console, output = terminal()
+    output = MemoryTerminal()
+    console = Console(
+        file=output, force_terminal=True, force_interactive=True, legacy_windows=False, color_system="standard", no_color=False, width=100
+    )
     counts = BatchSummary(selected=3, skipped=3)
     value = BatchSnapshot(BATCH, BatchState.SUCCEEDED, counts, result=BatchResult(BATCH, BatchState.SUCCEEDED, (), counts))
     asyncio.run(render_batch(SnapshotSource([value]), BATCH, console))
     # 一次快照 + Rich 退出时自身的最后一次渲染。
     assert len([write for write in output.writes if "跳过 3" in write]) == 2
+    frame = output.getvalue()
+    assert "\x1b[36m选中 3" in frame and "\x1b[1;33m跳过 3" in frame
+    assert all(f"\x1b[2m{label} 0" in frame for label in ("完成", "失败", "取消"))
+    assert "\x1b[1;31m" not in frame and "\x1b[1;32m" not in frame
+
+
+def test_terminal_summary_colors_and_plain_log_share_the_same_text():
+    from kmdr.frontend.terminal.output import Terminal
+
+    output = MemoryTerminal()
+    console = Console(
+        file=output, force_terminal=True, force_interactive=True, legacy_windows=False, color_system="standard", no_color=False, width=140
+    )
+    summary = download.summary_text(BatchState.FAILED, BatchSummary(4, 1, 1, 1, 1), BusinessError(51).info)
+    Terminal(console, True).show(summary)
+    frame = output.getvalue()
+    assert "\x1b[1;31m批次失败" in frame and "\x1b[31m首因 [51]" in frame
+    assert "\x1b[1;32m完成 1" in frame and "\x1b[1;31m失败 1" in frame and "\x1b[1;35m取消 1" in frame
+    Terminal(console, False).show(summary)
+    assert output.writes[-1].endswith(summary.plain + "\n") and "\x1b" not in output.writes[-1]
 
 
 def test_interactive_progress_matches_14_columns_and_colors():
@@ -382,6 +405,65 @@ def rows_with_estimates(output):
         return "/s" in clean, re.search(r"\d+:\d{2}:\d{2}", clean) is not None
 
     return [estimate(line) for line in frames_for(output)[-1].splitlines() if "同名卷" in line]
+
+
+def test_finished_speed_keeps_real_samples_when_other_volumes_continue():
+    console, output = terminal()
+    clock = ManualClock()
+    with download.ProgressRenderer(console, get_time=clock.time) as renderer:
+        renderer.update(snapshot(0, 0))
+        clock.move_to(0.25)
+        renderer.update(snapshot(100, 50))
+        clock.move_to(0.5)
+        renderer.update(snapshot(300, 100))
+        for instant, other in ((0.75, 200), (90, 300)):
+            clock.move_to(instant)
+            current = snapshot(999, other)
+            first, second = current.tasks
+            done = replace(first, state=VolumeState.COMPLETED, phase="completed")
+            renderer.update(replace(current, tasks=(done, second)))
+            line = next(line for line in frames_for(output)[-1].splitlines() if "同名卷" in line)
+            # Rich 以最早一个非零增量为时间起点，后 0.5 秒内共传输 899 字节。
+            assert "完成" in line and "1.8 kB/s" in line and "0:00:00" in line and "100.0%" in line
+
+
+@pytest.mark.parametrize("reason", ["instant", "one-sample", "stalled", "discarded", "fallback"])
+def test_finished_eta_is_zero_without_inventing_a_speed(reason):
+    console, output = terminal()
+    clock = ManualClock()
+    with download.ProgressRenderer(console, get_time=clock.time) as renderer:
+        if reason != "instant":
+            renderer.update(snapshot(0))
+        if reason in {"stalled", "discarded", "fallback"}:
+            clock.move_to(0.25)
+            renderer.update(snapshot(20))
+            clock.move_to(0.5)
+            renderer.update(snapshot(999 if reason == "stalled" else 60))
+            assert rows_with_estimates(output)[0][0]
+        if reason == "discarded":
+            clock.move_to(0.6)
+            renderer.update(snapshot(0))
+        clock.move_to(2 if reason == "stalled" else 0.75)
+        final = snapshot(999, state=BatchState.SUCCEEDED)
+        renderer.update(replace(final, tasks=(replace(final.tasks[0], fell_back=reason == "fallback"),)))
+    line = next(line for line in frames_for(output)[-1].splitlines() if "同名卷" in line)
+    assert "完成" in line and "0:00:00" in line and "?" in line and "/s" not in line
+
+
+@pytest.mark.parametrize("width", [24, 40, 60, 80, 120])
+def test_progress_elides_shared_filename_prefix_before_volume_or_extension(width):
+    output = MemoryTerminal()
+    console = Console(file=output, force_terminal=True, force_interactive=True, legacy_windows=False, width=width, height=10)
+    current = snapshot(123)
+    filename = "[Kmoe][" + "很长的书名" * 12 + "][同名卷].epub"
+    row = replace(current.tasks[0], filename=filename, phase="downloading")
+    asyncio.run(render_batch(SnapshotSource([replace(current, tasks=(row,))]), BATCH, console))
+    frame = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", frames_for(output)[0])
+    line = next(line for line in frame.splitlines() if "同名卷" in line)
+    assert "下载中" in line and cell_len(line) <= width
+    assert ("12.3%" if width < 34 else "123/999") in line
+    if width >= 40:
+        assert "[同名卷].epub" in line and "…" in line
 
 
 def test_rich_same_name_rows_stay_in_order_through_fallback(monkeypatch):

@@ -2,7 +2,8 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Optional
+from datetime import datetime
+from typing import Optional, Union
 from urllib.parse import urlencode
 
 from rich.console import Console
@@ -22,6 +23,7 @@ def literal(value: object) -> str:
 class Terminal:
     console: Console
     interactive: bool
+    verbose: bool = False
 
     @property
     def rich(self) -> bool:
@@ -37,9 +39,18 @@ class Terminal:
             error.hint = hint
             raise error
 
-    def show(self, text: str, *, style: str = "") -> None:
-        write = self.console.print if self.interactive else self.console.log
-        write(Text(text, style=style if self.rich else ""))
+    def show(self, text: Union[str, Text], *, style: str = "") -> None:
+        if not self.rich:
+            download.log_lines(self.console, str(text))
+            return
+        if isinstance(text, Text):
+            self.console.print(Text(text.plain) if self.console.no_color else text)
+        else:
+            self.console.print(Text(text, style=style))
+
+    def debug(self, message: str) -> None:
+        if self.verbose:
+            self.show(f"DEBUG: {literal(message)}", style="dim")
 
     def warnings(self, notices: tuple[Notice, ...]) -> None:
         for notice in dict.fromkeys(notices):
@@ -78,10 +89,22 @@ def account_text(view: AccountView) -> str:
     return "\n".join([title, *quota_lines(view)])
 
 
+def last_sync(timestamp: Optional[float]) -> str:
+    if not timestamp:
+        return "-"
+    try:
+        return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OverflowError, OSError):
+        return "-"
+
+
 def pool_text(result: AccountListResult) -> str:
     lines = [f"凭证池：{len(result.accounts)} 个账号，活跃账号可用额度合计：{mb(result.total_available_mb)}"]
-    for view in result.accounts:
+    if not result.accounts:
+        lines.append("凭证池为空，请先使用 'kmdr pool add' 命令添加凭证。")
+    for view in sorted(result.accounts, key=lambda item: (item.order is None, item.order)):
         lines.append(f"{account_text(view)}  优先级：{view.order if view.order is not None else '-'}  备注：{literal(view.note or '-')}")
+        lines.append(f"昵称：{literal(view.nickname or '-')}  最后更新：{last_sync(view.last_sync)}")
         lines.extend(f"警告：{notice.value}" for notice in view.warnings)
     lines.extend(f"警告：{notice.value}" for notice in result.warnings)
     return "\n".join(lines)
@@ -103,7 +126,8 @@ def config_text(view: ConfigView) -> str:
 
 
 def catalog_text(result: CatalogPage) -> str:
-    title = f"第 {result.page}/{result.total_pages or '?'} 页" if result.page is not None else "关注列表"
+    pages = result.total_pages if result.total_pages is not None else "?"
+    title = f"第 {result.page}/{pages} 页" if result.page is not None else "关注列表"
     lines = [f"{title}，共 {result.count} 本"]
     for index, book in enumerate(result.books, 1):
         lines.append(
@@ -119,7 +143,7 @@ def preview_text(view: DownloadPlanView) -> str:
             f"保存位置：{literal(view.target_path)}",
             f"选中 {len(view.selected)}，待下载 {len(view.pending)}，已有 {len(view.skipped)}",
             f"预计消耗：{mb(view.estimate_mb)}，可用额度：{mb(view.check.available_mb)}",
-            *(f"待下载：{literal(volume.name)}" for volume in view.pending),
+            *(f"待下载：{literal(volume.name)}（{mb(volume.size)}）" for volume in view.pending),
             *(f"已有：{literal(volume.name)}" for volume in view.skipped),
         ]
     )
