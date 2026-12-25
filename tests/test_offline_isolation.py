@@ -18,19 +18,44 @@ pytestmark = pytest.mark.skipif("KMDR_OFFLINE_ROOT" not in os.environ, reason="�
 
 
 def test_isolated_application_paths_and_credentials():
-    from kmdr.core.background import get_log_dir
-    from kmdr.core.defaults import Configurer
-
     root = Path(os.environ["KMDR_OFFLINE_ROOT"])
     assert Path.home() == Path(os.environ["HOME"]) == Path(os.environ["USERPROFILE"]) == root / "home"
     assert Path.cwd() == Path(os.environ["KMDR_TEST_DIR"]) == root / "downloads"
     assert Path(tempfile.gettempdir()) == Path(os.environ["XDG_RUNTIME_DIR"]) == root / "runtime"
-    assert Path(get_log_dir()) == root / "runtime" / "kmdr"
     assert os.environ["KMDR_TEST_LOCK_ID"] == root.name
     assert not any(name.startswith("KMOE_") for name in os.environ)
     isolated_file = root / "home" / ".kmdr"
     if "KMDR_BASELINE_SOURCE" in os.environ:
+        from kmdr.core.background import get_log_dir
+        from kmdr.core.defaults import Configurer
+
+        assert Path(get_log_dir()) == root / "runtime" / "kmdr"
         assert isolated_file.is_file()  # 仅历史快照要求旧 defaults 导入时创建配置。
+        _legacy_file(Configurer, isolated_file)
+        return
+
+    from kmdr.engine import DefaultConfigurer, KmdrEngine, SetBaseUrlRequest
+
+    async def exercise():
+        async with KmdrEngine() as engine:
+            config = engine.get(DefaultConfigurer)
+            assert (await config.set_base_url(SetBaseUrlRequest(SITE))).changed
+            assert (await config.read()).base_url == SITE
+
+    original = isolated_file.read_bytes() if isolated_file.exists() else None
+    try:
+        isolated_file.write_text(json.dumps({"cookie": COOKIE, "username": ACCOUNT}), encoding="ascii")
+        asyncio.run(exercise())
+        sample = json.loads(isolated_file.read_bytes())
+        assert sample["cookie"] == COOKIE and sample["username"] == ACCOUNT and sample["base_url"] == SITE
+    finally:
+        if original is None:
+            isolated_file.unlink(missing_ok=True)
+        else:
+            isolated_file.write_bytes(original)
+
+
+def _legacy_file(Configurer, isolated_file):
     config = Configurer()
     assert isolated_file.is_file()
     old_cookie, old_url, old_username = config.cookie, config.config.base_url, config.config.username

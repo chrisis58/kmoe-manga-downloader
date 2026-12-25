@@ -7,16 +7,17 @@ from types import SimpleNamespace
 import pytest
 
 from kmdr import engine as api
-from kmdr.engine import _credentials
-from kmdr.engine._gateway import KmoeGateway
+from kmdr.engine._accounts import credentials as _credentials
+from kmdr.engine._site.gateway import KmoeGateway
 from kmdr.kmoe._account import AccountProfile, RemoteAllowance
 from tests.compat_accounts.vectors import VECTORS
+from tests.packaging import expected_root
 
 
 @pytest.mark.parametrize("shape", VECTORS)
 @pytest.mark.parametrize("codec", ["utf-8", "gbk"])
-def test_actual_component_writes_historical_vector(target, sample, monkeypatch, shape, codec):
-    assert Path(api.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[2] / "src")
+def test_actual_component_writes_historical_vector(target, sample, monkeypatch, shape, codec, pytestconfig):
+    assert Path(api.__file__).resolve().is_relative_to(expected_root(pytestconfig))
     raw = sample(f"{shape}.{codec}")
     target.write_bytes(raw)
     assert not raw.isascii()

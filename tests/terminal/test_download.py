@@ -7,6 +7,7 @@ import sys
 from dataclasses import replace
 
 import pytest
+from rich.cells import cell_len
 from rich.console import Console
 from rich.live import Live
 from rich.progress import Progress
@@ -121,6 +122,74 @@ def test_rich_first_snapshot_all_skipped():
     asyncio.run(render_batch(SnapshotSource([value]), BATCH, console))
     # 一次快照 + Rich 退出时自身的最后一次渲染。
     assert len([write for write in output.writes if "跳过 3" in write]) == 2
+
+
+def test_interactive_progress_matches_14_columns_and_colors():
+    output = MemoryTerminal()
+    console = Console(
+        file=output, force_terminal=True, force_interactive=True, legacy_windows=False, color_system="standard", no_color=False, width=120
+    )
+    filename = "[Kmoe][示例][red].epub"
+    value = snapshot(123)
+    phases = [("waiting", 34, "等待中"), ("downloading", 36, "下载中"), ("retrying", 33, "重试中"), ("merging", 35, "合并中")]
+    values = [replace(value, tasks=(replace(value.tasks[0], phase=phase, filename=filename),)) for phase, _, _ in phases]
+    values.append(snapshot(999, state=BatchState.SUCCEEDED))
+    asyncio.run(render_batch(SnapshotSource(values), BATCH, console))
+    frames = [write for write in output.writes if "批次" in write]
+    for frame, (_, color, label) in zip(frames, phases):
+        assert f"\x1b[34m{filename}" in frame and f"\x1b[{color}m{label}" in frame
+        row = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", frame).strip().splitlines()[0]
+        assert row.index(filename) < row.index(label) < row.index("12.3%") < row.index("123/999 bytes")
+        assert re.search(r"\[\s*\?\s*,\s*-:--:--\s*\]", row)
+    assert "\x1b[32m完成" in frames[-1] and "100.0%" in frames[-1]
+
+
+def test_short_terminal_keeps_active_volume_and_batch_totals():
+    output = MemoryTerminal()
+    console = Console(file=output, force_terminal=True, force_interactive=True, legacy_windows=False, width=80, height=2)
+    value = snapshot(999, 999, 30)
+    tasks = tuple(replace(row, state=VolumeState.COMPLETED) for row in value.tasks[:2]) + value.tasks[2:]
+    active = replace(value, tasks=tasks, summary=BatchSummary(3, completed=2))
+    final = snapshot(999, 999, 999, state=BatchState.SUCCEEDED)
+    asyncio.run(render_batch(SnapshotSource([active, final]), BATCH, console))
+    first = next(write for write in output.writes if "第三卷" in write)
+    assert "30/999" in first and "完成 2" in first and "同名卷" not in first
+    assert "完成 3" in output.getvalue()
+
+
+@pytest.mark.parametrize("width", [40, 60, 80, 120])
+@pytest.mark.parametrize("failed", [False, True])
+def test_live_screen_keeps_state_and_summary_with_wide_labels(width, failed):
+    """按终端单元格核对实际 ANSI 输出，长卷名不能把状态和字节数挤掉。"""
+    output = MemoryTerminal()
+    console = Console(file=output, force_terminal=True, force_interactive=True, legacy_windows=False, width=width, height=12)
+    value = snapshot(123, 456)
+    rows = tuple(
+        replace(row, volume=replace(row.volume, name=f"第{i}卷 [red]中文长卷名" + "番外篇" * 18 + "\n\x1b[2J"), phase="downloading")
+        for i, row in enumerate(value.tasks, 1)
+    )
+    running = replace(value, tasks=rows)
+    state = BatchState.FAILED if failed else BatchState.SUCCEEDED
+    counts = BatchSummary(2, failed=1, cancelled=1) if failed else BatchSummary(2, completed=2)
+    states = (VolumeState.FAILED, VolumeState.CANCELLED) if failed else (VolumeState.COMPLETED,) * 2
+    result = BatchResult(BATCH, state, (), counts, BusinessError(51).info if failed else None)
+    tasks = tuple(replace(row, state=status, completed_bytes=row.completed_bytes if failed else 999) for row, status in zip(rows, states))
+    final = BatchSnapshot(BATCH, state, counts, tasks, result=result)
+    assert asyncio.run(render_batch(SnapshotSource([running, final]), BATCH, console)) == result
+    rendered = output.getvalue()
+    assert rendered.count("\x1b[?25l") == rendered.count("\x1b[?25h") == 1 and "\x1b[2J" not in rendered
+    frames = [re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text).strip("\r\n") for text in output.writes if "批次" in text]
+    for frame in (frames[0], frames[-1]):
+        assert all(cell_len(line) <= width for line in frame.splitlines()), frame
+        assert "第1卷" in frame and "第2卷" in frame, frame
+    for i, amount in enumerate((123, 456), 1):
+        line = next(line for line in frames[0].splitlines() if f"第{i}卷" in line)
+        assert "下载中" in line and f"{amount}/999" in line, frames[0]
+    for i, label in enumerate(("失败", "已取消") if failed else ("完成", "完成"), 1):
+        assert any(f"第{i}卷" in line and label in line for line in frames[-1].splitlines()), frames[-1]
+    compact = "".join(frames[-1].split())
+    expected = "批次失败：选中2，完成0，跳过0，失败1，取消1；首因[51]站点请求失败" if failed else "批次已完成：选中2，完成2，跳过0，失败0，取消0"
+    assert expected in compact, frames[-1]
 
 
 @pytest.mark.parametrize("tty,interactive", [(False, True), (True, False)])
@@ -353,8 +422,8 @@ def test_rich_same_name_rows_stay_in_order_through_fallback(monkeypatch):
             frames = frames_for(output)
             assert len(frames) == index + 1  # 实际终端写入：每快照一帧，不含启停。
             x_line, y_line = (line for line in frames[-1].splitlines() if "同名卷" in line)
-            assert phase in x_line and f"{x}/{total if total is not None else '?'}" in x_line
-            assert "downloading" in y_line and f"{y}/999" in y_line
+            assert ("回退中" if phase == "fallback" else "下载中") in x_line and f"{x}/{total if total is not None else '?'}" in x_line
+            assert "下载中" in y_line and f"{y}/999" in y_line
             assert rows_with_estimates(output) == [(x_estimate, x_estimate), (index > 1, index > 1)]
             actual_samples = {row.completed: [sample.completed for sample in row._progress] for row in live[0].renderable.tasks}
             assert actual_samples == {x: x_samples, y: [20] * index}

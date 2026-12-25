@@ -8,9 +8,9 @@ import weakref
 import pytest
 
 from kmdr import engine as api
-from kmdr.engine._context import EngineContext
-from kmdr.engine._gateway import KmoeGateway
-from kmdr.engine._refresh import Refreshes
+from kmdr.engine._accounts.refresh import Refreshes
+from kmdr.engine._runtime.context import EngineContext
+from kmdr.engine._site.gateway import KmoeGateway
 from kmdr.kmoe._account import AccountProfile, RemoteAllowance
 from tests.offline_support import SITE
 
@@ -87,6 +87,119 @@ async def _denied(engine, site, auth):
     with pytest.raises(api.BusinessError) as failure:
         await _follow(engine, auth)
     assert failure.value.code == 21 and site.followed_tokens == before
+
+
+@pytest.mark.parametrize("revoke_first", [False, True])
+@pytest.mark.parametrize("early", [False, True])
+def test_independent_logins_first_observe_the_same_new_cookie(setup, target, revoke_first, early):
+    async def run():
+        site = setup()
+        before = target.read_bytes()
+        async with api.KmdrEngine() as engine:
+            accounts = await engine._context.accounts()
+            first = _auth(engine, auto_save=False, **_LOGIN)
+            one = await site.next()
+            second = _auth(engine, auto_save=False, **_LOGIN)
+            two = await site.next()
+            assert site.requests == ["issued", "issued"]
+            if not revoke_first:
+                one, two, first, second = two, one, second, first
+            _answer(one, "C")
+            a = await first
+            if early:
+                assert (await accounts.invalidate(accounts.capture(a.account))).changed
+                _answer(two, "C")
+                with pytest.raises(api.BusinessError) as expired:
+                    await second
+                assert expired.value.code == 21
+            else:
+                _answer(two, "C", 33)
+                b = await second
+                assert a.view.available_mb == 42 and b.view.available_mb == 33
+                assert (await accounts.invalidate(accounts.capture(b.account))).changed
+                await _denied(engine, site, b)
+            await _denied(engine, site, a)
+        assert target.read_bytes() == before
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("username", [_NAME, None])
+@pytest.mark.parametrize("auto_save", [True, False])
+@pytest.mark.parametrize("rotation", [False, True])
+def test_late_response_cannot_restore_newly_revoked_temporary_authorization(setup, target, username, auto_save, rotation):
+    async def run():
+        site = setup(username=username)
+        if rotation:
+            site.issued = "C"
+        before = target.read_bytes()
+        async with api.KmdrEngine() as engine:
+            accounts = await engine._context.accounts()
+            first = _auth(engine, auto_save=False, **_LOGIN)
+            one = await site.next()
+            second = _auth(engine, auto_save=auto_save, **_LOGIN)
+            two = await site.next()
+            _answer(one, "C")
+            grant = await first
+            assert (await accounts.invalidate(accounts.capture(grant.account))).changed
+            _answer(two, "D" if rotation else "C")
+            with pytest.raises(api.BusinessError) as expired:
+                await second
+            assert expired.value.code == 21
+            await _denied(engine, site, grant)
+        assert target.read_bytes() == before
+        async with api.KmdrEngine() as restarted:
+            accounts = await restarted._context.accounts()
+            assert accounts.snapshot(accounts.current()).cookies == {"test-token": "A"}
+            assert accounts.view(accounts.members()[0]).available_mb == 16
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("via_new", [False, True])
+def test_add_promotes_temporary_identity_and_ends_old_authorization(setup, via_new):
+    async def run():
+        site = setup(username=None)
+        async with api.KmdrEngine() as engine:
+            accounts = await engine._context.accounts()
+            manager = engine.get(api.DefaultAccountManager)
+            assert (await manager.remove(api.AccountRequest(_NAME))).changed
+            first = _auth(engine, auto_save=False, **_LOGIN)
+            _answer(await site.next(), "C")
+            old = await first
+            previous = accounts.capture(old.account)
+            adding = asyncio.create_task(manager.add(api.AddAccountRequest(**_LOGIN)))
+            _answer(await site.next(), "C", 31)
+            assert (await adding).changed
+            await _denied(engine, site, old)
+            member = accounts.members()[0]
+            assert accounts.view(member).available_mb == 31
+            assert (await accounts.invalidate(accounts.capture(member) if via_new else previous)).changed is via_new
+            await _denied(engine, site, old)
+        async with api.KmdrEngine() as restarted:
+            accounts = await restarted._context.accounts()
+            assert accounts.view(accounts.members()[0]).status == ("invalid" if via_new else "active")
+            assert accounts.snapshot(accounts.current()).cookies == {"test-token": "A"}
+
+    asyncio.run(run())
+
+
+def test_cookie_only_rotated_grants_share_only_the_same_source(setup):
+    async def run():
+        site = setup(username=None, member="C")
+        async with api.KmdrEngine() as engine:
+            accounts = await engine._context.accounts()
+            grants = []
+            for _ in range(2):
+                waiting = _auth(engine, auto_save=False)
+                _answer(await site.next(), "C")
+                grants.append(await waiting)
+            assert (await accounts.invalidate(accounts.capture(grants[0].account))).changed
+            await _denied(engine, site, grants[1])
+            assert accounts.view(accounts.members()[0]).status == "active"
+            assert accounts.snapshot(accounts.current()).cookies == {"test-token": "A"}
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("username", [_NAME, None, "__FROM_COOKIE__"])
@@ -192,14 +305,25 @@ def test_revoked_or_reissued_destination_rejects_late_success(setup, target, kin
             assert site.requests == ["issued" if "password" in kind else "B" if kind == "refresh" else "A"]
             assert (await accounts.invalidate(sent)).changed
             if recover:
-                if kind == "refresh":
-                    # 恢复已撤销的独立登录；口令登录也会按规则同步同名成员。
+                if kind in ("refresh", "password"):
+                    # 5.14 不允许管理操作抢占；在合并点注入新代次，继续校验已发请求的晚到结果。
+                    with pytest.raises(api.AccountBusyError):
+                        await _auth(engine, **_LOGIN)
                     site.issued = token
-                    recovery = _auth(engine, **_LOGIN)
+                    recovery = _auth(engine, auto_save=False, **_LOGIN)
                 else:
                     recovery = asyncio.create_task(manager.refresh(api.AccountListRequest()))
                 _answer(await site.next(), token, 31)
-                await recovery
+                if kind in ("refresh", "password"):
+                    # 已失效的持久槽不能以只读身份重新授权，注入已知的模拟站点验证结果。
+                    with pytest.raises(api.BusinessError) as expired:
+                        await recovery
+                    assert expired.value.code == 21
+                    profile = AccountProfile("同昵称", 4, False, RemoteAllowance(1, 31, 0), None, {"test-token": token})
+                    accounts._save_login(accounts._resolve(victim), sent.credential.verified(profile), explicit=True)
+                    await accounts.save()
+                else:
+                    await recovery
             valid_bytes = target.read_bytes()
             _answer(old, token)
             if kind == "refresh":
@@ -224,10 +348,12 @@ def test_revoked_or_reissued_destination_rejects_late_success(setup, target, kin
     asyncio.run(run())
 
 
-def test_target_revoked_while_readonly_waiter_is_resuming(setup, monkeypatch):
+@pytest.mark.parametrize("password", [False, True])
+def test_target_revoked_while_readonly_waiter_is_resuming(setup, monkeypatch, password):
     async def run():
         site = setup(member="B")
-        original = Refreshes.run
+        method = "private" if password else "run"
+        original = getattr(Refreshes, method)
         captured, release = asyncio.Event(), asyncio.Event()
 
         async def pause(*args, **kwargs):
@@ -236,10 +362,10 @@ def test_target_revoked_while_readonly_waiter_is_resuming(setup, monkeypatch):
             await release.wait()
             return result
 
-        monkeypatch.setattr(Refreshes, "run", pause)
+        monkeypatch.setattr(Refreshes, method, pause)
         async with api.KmdrEngine() as engine:
             accounts = await engine._context.accounts()
-            task = _auth(engine, auto_save=False)
+            task = _auth(engine, auto_save=False, **(_LOGIN if password else {}))
             _answer(await site.next(), "B")
             await asyncio.wait_for(captured.wait(), 3)
             assert (await accounts.invalidate(accounts.capture(accounts.members()[0]))).changed

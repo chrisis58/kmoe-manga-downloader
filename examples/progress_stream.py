@@ -3,8 +3,8 @@
 import asyncio
 from tempfile import TemporaryDirectory
 
-from kmdr.engine._progress import BatchProgress
-from kmdr.engine._transfer import TransferProgress, write_response
+from kmdr.engine._scheduling.progress import BatchProgress
+from kmdr.engine._transfer.files import TransferProgress, write_response
 from kmdr.kmoe.models import VolInfo, VolumeType
 
 

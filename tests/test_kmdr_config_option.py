@@ -1,66 +1,38 @@
+import json
 import os
+from pathlib import Path
 
-import unittest
-from argparse import Namespace
+import pytest
 
-from kmdr.core.defaults import Configurer
-from kmdr.core.error import ValidationError
-from kmdr.main import main_sync as kmdr_main
-
-BASE_DIR = os.environ.get("KMDR_TEST_DIR", "./tests")
-
-configurer = Configurer()
+from kmdr.frontend.terminal.cli import execute
 
 
-class TestKmdrConfigOption(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        configurer.clear("option")
+@pytest.fixture
+def target():
+    root = Path(os.environ["KMDR_OFFLINE_ROOT"])
+    assert Path.home() == root / "home"
+    config = root / "home" / ".kmdr"
+    previous = config.read_bytes() if config.exists() else None
+    try:
+        config.write_text('{"option":{}}', encoding="ascii")
+        yield config
+    finally:
+        if previous is not None:
+            config.write_bytes(previous)
+        else:
+            config.unlink(missing_ok=True)
 
-    @classmethod
-    def tearDownClass(cls):
-        configurer.clear("option")
 
-    def tearDown(self):
-        configurer.clear("option")
+def test_invalid_options(target):
+    assert (
+        execute(["config", "-s", "other_invalid_arg=other", "dest=some:path:that:does:not:exist", "num_workers=not_a_number", "retry=not_a_number"])
+        == 41
+    )
+    options = json.loads(target.read_bytes())["option"]
+    assert options is not None and "other_invalid_arg" not in options
 
-    def test_invalid_options(self):
-        self.assertRaises(ValidationError, lambda: kmdr_main(
-            Namespace(
-                command="config",
-                set=[
-                    "other_invalid_arg=other",
-                    "dest=some:path:that:does:not:exist",
-                    "num_workers=not_a_number",
-                    "retry=not_a_number",
-                ],
-            )
-        ))
 
-        self.assertIsNotNone(configurer.option, "No options should be set due to invalid values")
-        self.assertNotIn("other_invalid_arg", configurer.option)
-
-    def test_set_options(self):
-        os.makedirs(os.path.join(BASE_DIR, self.test_set_options.__name__), exist_ok=True)
-
-        kmdr_main(
-            Namespace(
-                command="config",
-                set=[
-                    f"dest={os.path.join(BASE_DIR, self.test_set_options.__name__)}",
-                    "num_workers=4",
-                    "retry=5",
-                    "callback=echo '{v.name}' downloaded!",
-                ],
-            )
-        )
-
-        self.assertEqual(
-            configurer.option["dest"],
-            os.path.join(BASE_DIR, self.test_set_options.__name__),
-        )
-        self.assertEqual(configurer.option["num_workers"], 4)
-        self.assertEqual(configurer.option["retry"], 5)
-        self.assertEqual(configurer.option["callback"], "echo '{v.name}' downloaded!")
-
-        os.rmdir(os.path.join(BASE_DIR, self.test_set_options.__name__))
+def test_set_options(target, tmp_path):
+    callback = "echo '{v.name}' downloaded!"
+    assert execute(["config", "-s", f"dest={tmp_path}", "num_workers=4", "retry=5", f"callback={callback}"]) == 0
+    assert json.loads(target.read_bytes())["option"] == {"dest": str(tmp_path), "num_workers": 4, "retry": 5, "callback": callback}

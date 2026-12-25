@@ -31,6 +31,7 @@ class AccountProfile:
     ordinary: Optional[RemoteAllowance]
     vip: Optional[RemoteAllowance]
     cookies: Mapping[str, str] = field(repr=False)
+    diagnostic: Optional[str] = None
 
 
 _PROFILE_VARIABLE = re.compile(r"\bvar\s+(is_vip|user_level)\s*=\s*['\"]?([0-9]+)['\"]?\s*(?:;|$)")
@@ -62,11 +63,14 @@ def parse_account(html: str, cookies: dict[str, str]) -> AccountProfile:
         raise ResponseParseError("PROFILE_RESPONSE_INVALID", "无法识别账号资料页。")
     is_vip = int(variables.get("is_vip", 0)) > 0 or (vip is not None and not re.search(r"display\s*:\s*none\b", vip.get("style", ""), re.I))
     text = page.get_text(separator=" ", strip=True)
+    ordinary = _allowance(text, _ORDINARY)
+    missing_total = ordinary is None and not re.search(rf"{_ORDINARY[1]}\s*:\s*[0-9.]+\s*M", text)
     return AccountProfile(
         (nickname.get_text(strip=True).replace("\xa0", "") or None) if nickname else None,
         int(variables.get("user_level", 0)),
         is_vip,
-        _allowance(text, _ORDINARY),
+        ordinary,
         _allowance(text, _VIP) if is_vip else None,
         MappingProxyType(cookies),
+        "PROFILE_USER_TOTAL_MISSING" if missing_total else None,
     )

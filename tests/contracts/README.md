@@ -15,7 +15,7 @@ foreach ($v in '39','313') {
     if ($LASTEXITCODE) { throw '当前源码收集失败' }
     & $py -B -m tests.offline -q -rs tests
     if ($LASTEXITCODE) { throw '当前源码回归失败' }
-    & $py -B -m tests.offline --baseline -q -rs tests
+    & $py -B -m tests.offline --baseline -q -rs tests/baseline
     if ($LASTEXITCODE) { throw '历史基线回归失败' }
 }
 ```
@@ -24,11 +24,13 @@ foreach ($v in '39','313') {
 
 | 任务 | 证据 | 核对内容 |
 | --- | --- | --- |
-| 2.1 | `check_imports.py`、`test_models.py` | 三路首次导入、类型身份、旧会话注册及镜像优先级 |
+| 2.1 | `check_imports.py`、`test_models.py` | 三路首次导入、类型身份、入口延迟加载、注册表仅向当前引擎获取配置组件 |
 | 2.2 | `examples/shared_models.py`、`test_models.py` | 交叠选卷、顺序、对象复用、独立进度 |
 | 2.3 | `test_views.py`、`test_book_links.py` | 镜像来源、嵌套脱敏、只读配额、目录/详情/计划三入口的书链校验 |
 | 2.4 | `test_queries.py` | 操作内认证共享、单等待者取消隔离、重复取消期间的异步收尾、查询替换与错误 |
 | 2.5 | `test_execution.py` | 单卷交错调用、换号后仍使用原卷、成功、跳过、失败与取消 |
 | 2.6 | `examples/engine_contracts.py`、`test_api.py` | 六类契约、账号与配置、计划归属、未提交不可查、两批跨实现查询、观察、等待与整批取消 |
+
+`test_legacy_registration` 保留原节点名，验证迁移后的入口。`kmdr.main` 不加载引擎或终端；无论是否附带书链，CLI 注册表都只选择当前引擎的配置组件，书链不改写已保存的镜像。旧会话注册已移除；站点选择与凭证边界另见 `tests/gateway/test_query_origins.py` 和 `tests/gateway/test_legacy_mirror.py`。
 
 `examples/offline_components.py` 是固定数据的内存替身。这里只验证调用方式和结果语义，不证明真实独占、持久化、站点请求、队列调度、限频或文件传输已经实现。

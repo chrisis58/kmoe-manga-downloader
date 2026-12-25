@@ -5,8 +5,8 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from kmdr.engine import BusinessError, KmdrEngine, Notice
-from kmdr.engine import _config as storage
-from kmdr.engine._accounts import CredentialSnapshot
+from kmdr.engine._accounts.credentials import CredentialSnapshot
+from kmdr.engine._config import store as storage
 
 
 @pytest.mark.parametrize("shape", ["cookie-only", "mirror", "pool"])

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, create_autospec
 
 import pytest
 
-from kmdr.engine._gateway import KmoeGateway, open_gateway
+from kmdr.engine._site.gateway import KmoeGateway, open_gateway
 from kmdr.engine.errors import BusinessError
 from kmdr.kmoe.client import KmoeClient
 from kmdr.kmoe.errors import CommunicationError, KmoeError, ResponseParseError, SiteRejected

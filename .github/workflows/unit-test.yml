@@ -2,18 +2,31 @@ name: Unit Tests
 
 on:
   push:
-    branches: [ main, 'release/**' ]
+    branches: [ main, 'dev/**', 'release/**' ]
     paths:
       - 'src/**'
       - 'tests/**'
+      - 'examples/**'
       - '.github/workflows/unit-test.yml'
       - "pyproject.toml"
       - "poetry.lock"
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ['3.9', '3.13']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      PYTHONIOENCODING: utf-8
 
     steps:
     - name: Checkout code
@@ -21,27 +34,44 @@ jobs:
       with:
         fetch-depth: 0
 
-    - name: Setup Warp
-      uses: fscarmen/warp-on-actions@v1.3
-      with:
-        stack: ipv4
-        mode: client
-
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: '3.9'
+        python-version: ${{ matrix.python }}
 
     - name: Install dependencies and project
       run: |
         python -m pip install --upgrade pip
-        pip install pytest
-        pip install -e .
+        python -m pip install pytest -e .
 
-    - name: Run tests with pytest
-      env:
-        KMOE_USERNAME: ${{ secrets.KMOE_USERNAME }}
-        KMOE_PASSWORD: ${{ secrets.KMOE_PASSWORD }}
-        KMDR_TEST_DOWNLOAD_GAP_SECONDS: ${{ vars.KMDR_TEST_DOWNLOAD_GAP_SECONDS }}
+    - name: Collect offline suite
+      run: python -B -m tests.offline --collect-only -q tests
+
+    - name: Exercise cold imports and the headless caller in separate interpreters
+      shell: bash
       run: |
-        pytest
+        set -eu
+        for node in tests/kmoe/check_isolation.py tests/lifecycle/check_cold.py \
+          'tests/lifecycle/check_legacy.py::test_legacy_mirror[missing]' \
+          'tests/lifecycle/check_legacy.py::test_legacy_mirror[stored]' \
+          'tests/contracts/check_imports.py::test_import[kmdr.core]' \
+          'tests/contracts/check_imports.py::test_import[kmdr.core.structure]' \
+          'tests/contracts/check_imports.py::test_import[kmdr.kmoe.models]' \
+          'tests/contracts/check_imports.py::test_public_example[shared_models]' \
+          'tests/contracts/check_imports.py::test_public_example[engine_contracts]' \
+          tests/contracts/check_imports.py::test_legacy_registration tests/integration/check_headless.py; do
+          python -B -m tests.offline -q "$node"
+        done
+
+    - name: Run offline suite without site credentials
+      run: python -B -m tests.offline -q -rs tests
+
+    - name: Check Windows process exclusivity and release
+      if: runner.os == 'Windows'
+      run: python -B -m tests.offline_pair
+
+    - name: Prepare build and test wheels
+      run: python -m pip wheel --wheel-dir "${{ runner.temp }}/dependencies" . pytest poetry-core "poetry-dynamic-versioning>=1,<2"
+
+    - name: Rebuild offline and exercise installed distribution outside checkout
+      run: python -B -m tests.packaging.verify "${{ runner.temp }}/dependencies"

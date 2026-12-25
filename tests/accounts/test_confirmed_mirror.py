@@ -7,7 +7,7 @@ import threading
 import pytest
 
 from kmdr import engine as api
-from kmdr.engine import _config
+from kmdr.engine._config import store as _config
 from tests.compat_accounts.vectors import CONFIRMED, VECTORS, old_rewrite
 from tests.offline_support import SITE
 

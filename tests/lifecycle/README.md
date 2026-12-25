@@ -10,23 +10,45 @@ python -B -m tests.offline -q 'tests/lifecycle/check_legacy.py::test_legacy_mirr
 python -B -m tests.offline -q tests/lifecycle tests/accounts tests/gateway tests/contracts
 python -B -m tests.offline --collect-only -q tests
 python -B -m tests.offline -q -rs tests
-python -B -m tests.offline --baseline -q -rs tests
+python -B -m tests.offline --baseline -q -rs tests/baseline
 ```
 
 - `check_cold.py` 在导入前观察配置文件的打开操作；使用隔离后的默认主目录。空进出和显式获取可选实现不载入存储、凭证池、会话、站点客户端或终端模块。
-- `check_legacy.py` 的两个节点分别验证旧入口在无配置和已有配置时的导入、显式覆盖、首次实际取用及并发上下文隔离。
+- `check_legacy.py` 保留两个旧节点名，分别验证无配置和已有配置时的新命令入口。导入、帮助、版本、获取配置组件及构造显式书链请求均不开配置。并发首次读取和后续重复读取总共只尝试打开配置一次，只读且不受书链影响。缺失时默认配置由临时文件原子发布。测试用隔离样本的一次 `Path.read_bytes()` 校准审计序列：CPython 3.9 的 `opener` 额外触发一次底层 `os.open`，两层都核对只读标志。
 - `test_scope.py` 用各用例独立的临时目标验证同进程竞争、异步作用域、组件构造计数、循环依赖、失败重试、跨循环拒绝、进入取消及重复退出。锁名由规范目标与系统用户决定，不让应用按测试环境变量另选锁。
 - `test_resources.py` 对真实配置和账号存储控制线程交接时序，对真实会话和网关控制工厂或关闭时序，不发送请求。覆盖单等待者取消、竞争时只初始化一次、失败回收、拒绝迟到结果、逆序收尾和异常退出。
 - `test_pool.py` 使用真实池、账号和配置依赖，验证不提前建池、同作用域单例、重启后隔离、失败重试、单等待者取消以及关闭次序。
 
-这些用例不验证跨进程、跨登录会话或异机行为，也不代表旧 CLI 和下载调度已切换。固定历史源码另跑，不以历史结果替代当前实现的回归。
+这些用例不验证跨进程、跨登录会话或异机行为。固定历史源码另跑，不以历史结果替代当前实现的回归。
+
+## 5.10、5.13、5.17 有效参数、持久化与连接
+
+```powershell
+python -B -m tests.offline -q --tb=short tests/lifecycle/test_download_parameters.py tests/lifecycle/test_download_binding.py tests/lifecycle/test_config_writes.py tests/lifecycle/test_proxy_options.py
+```
+
+Windows、CPython 3.9.25 和 3.13.15：上述四个文件随当前源码的 947 项离线联测执行，两个环境中这四组专项均通过。此结果仅覆盖这些专项，不代表整个联测套件通过。
+
+- 数值专项核对显式覆盖、缺省、非法值、并发首次读取以及列表刷新并发。配置修复同时核对 JSON 类型与重启结果，避免 `false` 与 `0` 被当成同一个值。
+- 跨层专项使用真实计划、池预览、调度和池模式 Refer 策略，以内存替身代替镜像探测、取源与文件传输。已存并发为 3、临时覆盖为 1；规划后修改并发、重试和代理，核对首次提交的消费者与实际会话仍使用原设置。已选定直连的计划也不继承后来的代理。
+- 写入专项在同目录临时文件关闭后阻塞第一次 `os.replace`，交错重复取消、同账号与另一账号变更、排队保存及引擎退出。分别放行成功或注入替换失败，核对替换顺序、脏快照重试、独占释放、重启读回和任务回收。
+- 连接专项记录真实会话构造参数，以内存协议响应交错相同代理地址、不同认证信息和直连。检查配置与计划视图、警告、业务错误和日志不含虚构密码。
+
+### 5.7 历史读写对照（不是当前源码测试）
+
+```powershell
+foreach ($tag in 'v1.0.0','v1.2.5','v1.3.0') { python -B -m tests.offline --history $tag -q tests/compat_accounts/check_history.py }
+python -B -m tests.offline --baseline -q tests/compat_accounts/check_history.py
+```
+
+Windows、CPython 3.13.15：以上四版分别 8 项通过。UTF-8、GBK 两种编码均核对完整 JSON；旧版本重写会丢弃镜像确认扩展。当前实现对这些重写结果的处理需另用 `python -B -m tests.offline -q tests/accounts/test_confirmed_mirror.py tests/accounts/test_roundtrip.py` 验证。
 
 ## 5.6 同进程独占专项（部分验证）
 
 ```powershell
 python -B -m tests.offline -q -rs tests/lifecycle/test_exclusive.py tests/lifecycle/test_scope.py::test_cancellation_during_thread_acquisition_waits_for_release tests/lifecycle/test_scope.py::test_repeated_exit_with_cancellation_keeps_exclusive_until_finished
-ruff check --no-cache src/kmdr/engine/_exclusive.py tests/lifecycle/test_exclusive.py
-ruff format --check --no-cache src/kmdr/engine/_exclusive.py tests/lifecycle/test_exclusive.py
+ruff check --no-cache src/kmdr/engine/_runtime/exclusive.py tests/lifecycle/test_exclusive.py
+ruff format --check --no-cache src/kmdr/engine/_runtime/exclusive.py tests/lifecycle/test_exclusive.py
 ```
 
 - 使用隔离后的默认主目录观察八个候选者只有一个进入、七个返回 14，持有及释放后根部不增加文件。其余配置均在单例私有临时目录中。切换工作目录后相对别名仍竞争同一目标，两个不同目标能同时保存各自的值。已有的取消用例分别把取锁线程和退出收尾停在受控位置，验证取消未提前解锁、收尾完成后可重开。

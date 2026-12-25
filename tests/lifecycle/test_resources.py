@@ -7,7 +7,9 @@ import pytest
 from aiohttp import ClientSession, DummyCookieJar, TCPConnector
 
 from kmdr import engine as api
-from kmdr.engine import _accounts, _config, _gateway
+from kmdr.engine._accounts import store as _accounts
+from kmdr.engine._config import store as _config
+from kmdr.engine._site import gateway as _gateway
 
 pytestmark = pytest.mark.usefixtures("isolated_target")
 SITE = "https://mock.invalid"

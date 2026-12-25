@@ -4,12 +4,16 @@ import asyncio
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
+from aiohttp import ClientHttpProxyError
 
 from kmdr import engine as api
-from kmdr.engine import _config, _connection, _gateway
-from kmdr.engine._refresh import Refreshes
+from kmdr.engine._accounts.refresh import Refreshes
+from kmdr.engine._config import store as _config
+from kmdr.engine._site import connection as _connection
+from kmdr.engine._site import gateway as _gateway
 from kmdr.kmoe._account import AccountProfile, RemoteAllowance
 from kmdr.kmoe.errors import CommunicationError, KmoeError, ResponseParseError, SiteRejected
 
@@ -50,7 +54,7 @@ class _Station:
                 station.events.append("session-closed")
 
         class Client:
-            def __init__(self, session, base_url):
+            def __init__(self, session, base_url, *, before_credentials):
                 self.origin = base_url
                 self.session = session
 
@@ -249,20 +253,30 @@ def test_shared_failure_retries_and_old_completion_cannot_remove_replacement(sta
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("gateway_first", [False, True])
+@pytest.mark.parametrize("gateway_first", [False, True, "password", "cancelled-password"])
 def test_shutdown_drains_refresh_before_connection_in_either_order(station, gateway_first):
     async def run():
         site = station()
         baseline = asyncio.all_tasks()
         engine = await api.KmdrEngine().__aenter__()
-        request = _authenticate(engine) if gateway_first else _status(engine)
+        if gateway_first in ("password", "cancelled-password"):
+            request = _authenticate(engine, username="fixture-user", password="fixture-password")
+        else:
+            request = _authenticate(engine) if gateway_first else _status(engine)
         call = await site.next()
         call.finish.clear()
+        if gateway_first == "cancelled-password":
+            request.cancel()
+            await asyncio.wait_for(call.finishing.wait(), 3)
+            request.cancel()
         accounts = await engine._context.accounts()
         gateway = await engine._context.gateway(_BUILTIN, api.ConnectionOptions(proxy=_PROXY))
         manager = engine.get(api.DefaultAccountManager)
         closing = asyncio.create_task(engine.__aexit__(None, None, None))
         try:
+            # 口令请求也可能在退出任务启动前就已经进入 finally；不要取消尚未执行的 __aexit__。
+            await asyncio.sleep(0)
+            assert accounts._refreshes._stopped
             await asyncio.wait_for(call.finishing.wait(), 3)
             assert "session-closed" not in site.events and not closing.done()
             for _ in range(2):
@@ -328,14 +342,23 @@ def _expired():
 
 
 async def _login(engine, site, token, balance):
+    # 5.14 禁止公开写入抢占在线验证。先验立即报忙，再在存储合并点注入已验证的换代结果，
+    # 保留成功、失败、降级和 ABA 晚到时的第二道防线；仍通过真实网关完成口令验证。
+    with pytest.raises(api.AccountBusyError):
+        await _authenticate(engine, username="fixture-user", password="fixture-password")
     site.issued = token
-    login = _authenticate(engine, username="fixture-user", password="fixture-password")
+    login = _authenticate(engine, username="fixture-user", password="fixture-password", auto_save=False)
     call = await site.next()
     assert call.token == token
     call.accept(balance)
     result = await asyncio.wait_for(login, 3)
     assert result.view.available_mb == balance
-    return result
+    accounts = await engine._context.accounts()
+    account = accounts._resolve(result.account)
+    account.temporary = False
+    accounts._temporary.discard(account)
+    accounts._save_login(account, account.credential, explicit=True)
+    await accounts.save()
 
 
 async def _assert_current(engine, token, balance):
@@ -522,6 +545,44 @@ def backoffs(monkeypatch):
 
 def _communication(status):
     return CommunicationError("fixture-secret", status=status)
+
+
+@pytest.mark.parametrize("status", [403, 407])
+@pytest.mark.parametrize("prior", [0, 1, 2])
+def test_preflight_proxy_refusal_never_grants_degraded_access(status, prior, target, sample, monkeypatch, backoffs):
+    """在 CONNECT 处拒绝，贯穿协议、增强网关、预检消费者，不直接注入业务码。"""
+    before = sample("pool.utf-8")
+    target.write_bytes(before)
+    calls = []
+
+    class Session:
+        def __init__(self, *, proxy, **kwargs):
+            assert proxy == _PROXY
+
+        def request(self, method, url, **kwargs):
+            assert method == "GET" and url.path == "/my.php" and kwargs["cookies"] == {"test-token": "fake-only"}
+            calls.append(url)
+            raise ClientHttpProxyError(SimpleNamespace(real_url=url), (), status=503 if len(calls) <= prior else status, message="fixture-secret")
+
+        async def close(self):
+            pass
+
+    async def probe(client, *args, **kwargs):
+        return _BUILTIN
+
+    monkeypatch.setattr(_connection, "ClientSession", Session)
+    monkeypatch.setattr(_connection.KmoeClient, "probe_mirror", probe)
+
+    async def run():
+        async with api.KmdrEngine() as engine:
+            with pytest.raises(api.BusinessError) as caught:
+                await _authenticate(engine, for_download=True, connection=api.ConnectionOptions(proxy=_PROXY))
+            assert caught.value.info == api.BusinessError(51).info and caught.value.__context__ is caught.value.__cause__ is None
+            assert len(calls) == prior + 1 and backoffs == [1, 2][:prior]
+            await _assert_current(engine, "fake-only", 16)
+
+    asyncio.run(run())
+    assert target.read_bytes() == before
 
 
 @pytest.mark.parametrize("last", [None, 408, 429, 500, 502, 503, 504, "parse"])

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from kmdr import engine as api
-from kmdr.engine import _exclusive
+from kmdr.engine._runtime import exclusive as _exclusive
 
 
 async def _busy():

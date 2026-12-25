@@ -12,7 +12,13 @@ def test_cold_import_and_empty_scope(capsys):
     config = Path.home() / ".kmdr"
     assert not config.exists()
     forbidden = ("kmdr.core", "kmdr.frontend", "kmdr.main", "kmdr.module", "rich", "aiohttp", "kmdr.kmoe.client")
-    forbidden += tuple(f"kmdr.engine._{name}" for name in ("config", "accounts", "pool", "gateway", "connection"))
+    forbidden += (
+        "kmdr.engine._config.store",
+        "kmdr.engine._accounts.store",
+        "kmdr.engine._accounts.pool",
+        "kmdr.engine._site.gateway",
+        "kmdr.engine._site.connection",
+    )
     accesses = []
 
     def watch(event, args):
@@ -26,7 +32,9 @@ def test_cold_import_and_empty_scope(capsys):
         before = asyncio.all_tasks()
         async with api.KmdrEngine():
             assert not config.exists()
-        assert "kmdr.engine._management" not in sys.modules and "kmdr.engine._queries" not in sys.modules
+        assert "kmdr.engine._accounts.manager" not in sys.modules
+        assert "kmdr.engine._config.manager" not in sys.modules
+        assert "kmdr.engine._site.queries" not in sys.modules
         expected = {
             "DefaultAuthenticator": api.Authenticator,
             "CachedAuthenticator": api.Authenticator,

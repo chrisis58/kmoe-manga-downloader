@@ -7,7 +7,7 @@ import pytest
 from aiohttp import ClientResponse, ClientSession, DummyCookieJar, TCPConnector, web
 
 from examples.kmoe_offline import local_site
-from kmdr.engine._gateway import open_gateway
+from kmdr.engine._site.gateway import open_gateway
 from kmdr.engine.errors import BusinessError
 from kmdr.kmoe.client import KmoeClient
 from kmdr.kmoe.models import BookInfo, VolInfo

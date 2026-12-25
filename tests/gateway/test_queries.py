@@ -9,11 +9,11 @@ import pytest
 from aiohttp import ClientSession
 
 from kmdr import engine as api
-from kmdr.engine import _exclusive
-from kmdr.engine._context import EngineContext
-from kmdr.engine._gateway import KmoeGateway
-from kmdr.engine._queries import CachedAuthenticator, DefaultAuthenticator, DefaultCataloger, DefaultLister, query_operation
-from kmdr.engine._site import select_gateway, select_site
+from kmdr.engine._runtime import exclusive as _exclusive
+from kmdr.engine._runtime.context import EngineContext
+from kmdr.engine._site.gateway import KmoeGateway
+from kmdr.engine._site.mirrors import select_gateway, select_site
+from kmdr.engine._site.queries import CachedAuthenticator, DefaultAuthenticator, DefaultCataloger, DefaultLister, query_operation
 from kmdr.kmoe.client import KmoeClient
 from kmdr.kmoe.errors import KmoeError, ResponseParseError, SiteRejected
 from kmdr.kmoe.models import BookInfo, VolInfo, VolumeType

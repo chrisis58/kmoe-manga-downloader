@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from kmdr.engine._progress import BatchProgress
+from kmdr.engine._scheduling.progress import BatchProgress
 from kmdr.engine.views import BatchState, BatchSummary, VolumeResult, VolumeState
 from kmdr.kmoe.models import VolInfo, VolumeType
 

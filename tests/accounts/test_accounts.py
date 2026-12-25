@@ -5,10 +5,11 @@ from copy import copy
 import pytest
 
 from kmdr import engine as api
-from kmdr.engine import _config, _exclusive
-from kmdr.engine._accounts import AccountStore
-from kmdr.engine._config import ConfigStore
-from kmdr.engine._gateway import KmoeGateway
+from kmdr.engine._accounts.store import AccountStore
+from kmdr.engine._config import store as _config
+from kmdr.engine._config.store import ConfigStore
+from kmdr.engine._runtime import exclusive as _exclusive
+from kmdr.engine._site.gateway import KmoeGateway
 from kmdr.kmoe._account import AccountProfile, RemoteAllowance
 from kmdr.kmoe.errors import SiteRejected
 

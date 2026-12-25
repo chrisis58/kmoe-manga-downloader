@@ -1,7 +1,7 @@
 import unittest
 
-from kmdr.module.picker.utils import resolve_volume
-from kmdr.core.error import ArgsResolveError
+from kmdr.engine import BusinessError
+from kmdr.frontend.terminal.picker import resolve_volume
 
 
 class TestVolumeResolve(unittest.TestCase):
@@ -43,8 +43,10 @@ class TestVolumeResolve(unittest.TestCase):
         assert ret == {1, 2, 3, 4, 5, 6}
 
     def test_resolve_volume_invalid(self):
-        with self.assertRaises(ArgsResolveError):
+        with self.assertRaises(BusinessError) as failure:
             resolve_volume("invalid")
+        self.assertEqual(failure.exception.code, 12)
 
-        with self.assertRaises(ArgsResolveError):
+        with self.assertRaises(BusinessError) as failure:
             resolve_volume("-1,2")
+        self.assertEqual(failure.exception.code, 12)

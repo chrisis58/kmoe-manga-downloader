@@ -17,7 +17,7 @@ def offline_home(tmp_path):
 
 @pytest.fixture
 def isolated_target(tmp_path, monkeypatch):
-    from kmdr.engine import _exclusive
+    from kmdr.engine._runtime import exclusive as _exclusive
 
     source = tmp_path / ".kmdr"
     monkeypatch.setattr(_exclusive, "_config_path", lambda: source)

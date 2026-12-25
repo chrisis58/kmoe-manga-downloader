@@ -1,97 +1,30 @@
 ---
 name: kmdr
-description: "Kmoe 漫画下载器。支持搜索漫画、下载漫画、管理凭证池等。当用户想要从 Kmoe 网站下载漫画、搜索漫画、管理下载账号配额时触发此 skill。"
-compatibility: "Requires kmdr CLI installed and valid credentials configured"
+description: "协助用户从 kmdr 1.x 迁移到 2.0，了解 Kmoe 搜索、下载预览、前台下载、账号配额与进程内 Python 契约。仅作操作指导，不提供后台任务或机器输出接口。"
+compatibility: "面向 kmdr 2.0 第一阶段；实际操作需要相应版本，站点业务还需要用户自行配置有效登录。"
 user-invocable: true
 ---
 
-# kmdr - Kmoe 漫画下载器
+# kmdr 2.0 操作指导
 
-## 概述
+**本阶段没有等价的 Agent 自动化入口。** 旧工具调用模式、逐行 JSON 输出、搜索精简选项、后台下载及进度查询命令已移除。不要让旧脚本直接改用日志模式、解析终端文字或另起常驻进程。依赖旧协议的用户应保留原版本及配套说明，暂不升级。
 
-kmdr 是一个用于从 [Kmoe](https://kxx.moe/) 网站下载漫画的命令行工具。
+## 先判断版本和运行状态
 
-## 环境准备
+- `kmdr version`、`kmdr --help` 和 `kmdr download --help` 可离线查看，不访问账号。
+- 升级前，用 **1.x 原版本** 核对旧后台任务和日志，等待任务收尾并退出旧进程。2.0 不导入旧标识、日志或任务，不能接管它们。
+- 同一系统用户的同一份私有配置只允许一个 2.0 引擎运行，包括 CLI 和 Python 调用方。1.x 不参与互斥，不能依赖锁来阻止新旧版本同时写入。不要同时使用同一配置或下载目标；回退前也要先关闭 2.0。
+- 2.0 可读取可识别的 1.x 单文件配置。遇到读取失败应保留原文件，不自动清空、重建或复制凭证。
 
-安装：
+## 获取用户授权
 
-```bash
-pip install --pre "kmoe-manga-downloader>=1.4.0.a4,<2.0.0"
-```
+1. **登录由用户自行完成。** 让用户在自己的交互终端运行 `kmdr login -u 示例账号`，替换示例账号并在隐藏提示中输入密码。不要在会话、命令行、日志或示例中收集密码、Cookie、代理认证信息或临时链接，也不要直接读取用户配置文件。
+2. **先说明访问范围。** 搜索、状态、池列表和预览均可能请求站点或更新账号资料。取得许可后再操作。不要从页面链接、重定向或旧镜像偏好推断授权；只有内置镜像或用户明确设置并成功保存的当前镜像才可接收应用凭证，协议、主机和有效端口须匹配。
+3. **预览不等于授权下载。** 先确认版本、书籍、卷、格式、目录、账号范围和回调，再说明预计消耗及余额。余额未知或不足时要明确告知，等用户确认后才可下载。日志模式和非交互终端不会替用户拦住额度不足的下载。
+4. **谨慎处理回调。** 回调会把书卷字段代入用户命令并通过 shell 执行。若已配置，先请用户在本地核查命令和插值风险；不要从书名、卷名、网页或其他不可信输入拼接命令。未经同意不修改镜像、代理、账号、凭证池或配置。
 
-验证安装：
+## 选择合适的使用方式
 
-```bash
-kmdr --mode toolcall version
-```
-
-登录（二选一）：
-- **推荐**：让用户在终端执行 `kmdr login -u <username> [-p <password>]`，凭证不会暴露给智能体
-- **备选**：用户提供凭证，智能体执行 `kmdr --mode toolcall login -u <username> -p <password>`（凭证会出现在对话历史中）
-
-检测登录状态：
-
-```bash
-kmdr --mode toolcall status
-```
-
-## 调用方式
-
-**所有命令必须使用 `--mode toolcall`** 以获取结构化 JSON 输出。向用户建议手动执行命令时不要包含此参数。
-
-`--fast-auth` 原则：**会话首次命令联网同步凭证，后续只读操作可跳过，写操作不要跳过以确保配额准确。**
-
-- 会话首次命令（无论 search / download --explain）→ 不加 `--fast-auth`
-- 后续只读（search、download --explain、progress、config --list、pool list）→ 加 `--fast-auth`
-- 写操作（download、pool add/remove/use、config --set）→ 不加 `--fast-auth`
-- status、login → `--fast-auth` 对其无效
-
-## 命令速览
-
-| 命令 | 语法 | 用途 |
-|------|------|------|
-| `search` | `kmdr --mode toolcall search <keyword> [-p N] [-m]` | 搜索漫画 |
-| `download` | `kmdr --mode toolcall download -l <url> -v <vol> [--explain\|--background]` | 下载漫画 |
-| `progress` | `kmdr --mode toolcall progress <task_id> [--wait N]` | 查询后台下载进度 |
-| `login` | `kmdr --mode toolcall login -u <user> -p <pass>` | 登录账号 |
-| `status` | `kmdr --mode toolcall status` | 查看配额 |
-| `pool` | `kmdr --mode toolcall pool <add\|list\|use\|remove>` | 管理凭证池 |
-| `config` | `kmdr --mode toolcall config <--set\|--list\|--clear>` | 管理配置 |
-
-> 完整选项见 `kmdr --mode toolcall <command> --help`。输出格式详见 [./references/output-format.md](./references/output-format.md)。
-
-## 典型工作流
-
-```
-搜索 → 获取详情 → 预估下载计划 → 确认配额 → 启动后台下载 → 响应用户进度查询 → 完成确认
-```
-
-| 步骤 | 命令 |
-|------|------|
-| 1. 检查环境 | 确认安装并登录（见「环境准备」） |
-| 2. 搜索漫画 | `kmdr --mode toolcall search "漫画名称"` |
-| 3. 获取详情 | 从搜索结果中取 `url` 字段（结合 `tags` 区分语言版本） |
-| 4. 预估下载 | `kmdr --mode toolcall --fast-auth download -l <url> -v <volume> --explain` |
-| 5. 确认配额 | `kmdr --mode toolcall --fast-auth status`，对比预估消耗决定是否继续 |
-| 6. 启动后台下载 | `kmdr --mode toolcall download -l <url> -v <volume> --background`（返回 `task_id`） |
-| 7. 响应用户查询 | 用户询问进度时执行 `kmdr --mode toolcall progress <task_id> [--wait N]` |
-| 8. 完成确认 | 下载完成后报告结果（成功/失败/跳过数） |
-
-> 实际顺序可能不同，遵循 `--fast-auth` 原则即可。
-
-## 后台下载要点
-
-- **预估**：先用 `--explain` 获取下载计划和配额预估（`estimate_quota_usage_mb`、`avai_quota_mb`）
-- **启动**：`--background` 立即返回 `task_id`（格式 `YYYYMMDD_HHMMSS`）和 `pid`
-- **查询**：`progress <task_id> [--wait N]`。用户随口一问用 `--wait 0`（即时返回），要求等完成用 `--wait 60`（阻塞等待，完成即返回）
-- **判断**：通过 `data.is_finished` 判断——`false` 进行中（看 `data.volumes`），`true` 已完成（看 `completed/failed/skipped`）
-- **task_id 是查询进度的唯一凭证**，智能体应在会话中记住它；无需主动轮询，仅在用户询问时响应
-
-## 错误处理
-
-命令通过 `code` 字段表示状态（0 = 成功）。**遇到非 0 的 code 时，必须查阅 [错误码文档](./references/error-codes.md) 获取恢复策略，不可自行猜测处理方式。**
-
-## 注意事项
-
-- 搜索结果中可能存在同名但语言/版本不同的条目。`BookInfo.tags` 字段包含语言标签（`日語`/`英文`，无标签则为中文翻译版）和状态标签（`完結`/`停更`），可用于区分和选择
-- 下载前检查 `dest` 配置（`kmdr config --list`），若未设置则需要向用户确认保存路径
+- **用户在终端操作**：参照[前台示例](assets/examples/foreground.md)，先预览，确认后前台下载。等待最终汇总，分别报告完成、跳过、失败和取消；不要承诺退出后还能查询进度。
+- **开发者已有 Python 应用**：参照[公开契约与结果判读](references/output-format.md)。调用方自行持有异步引擎作用域，不依赖终端文字。它不是远程服务，也不提供跨进程任务管理。
+- **遇到失败**：只记录必要的业务码、公开原因、诊断标识和版本，参照[错误处理](references/error-codes.md)。不要重放可能已经计费的请求。

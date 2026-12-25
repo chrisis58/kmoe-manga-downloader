@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 
 from kmdr import engine as api
-from kmdr.engine._accounts import AccountStore
-from kmdr.engine._config import ConfigStore
-from kmdr.engine._pool import CredentialPool
+from kmdr.engine._accounts.pool import CredentialPool
+from kmdr.engine._accounts.store import AccountStore
+from kmdr.engine._config.store import ConfigStore
 
 pytestmark = pytest.mark.usefixtures("isolated_target")
 

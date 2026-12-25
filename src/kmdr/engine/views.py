@@ -6,7 +6,7 @@ from typing import Optional
 
 from kmdr.kmoe.models import BookInfo, VolInfo, VolumeType
 
-from ._urls import is_public_book_link
+from ._site.urls import is_public_book_link
 from .errors import BusinessError, ErrorInfo
 
 
@@ -50,7 +50,9 @@ class Notice(Enum):
     DEGRADED = "本次下载预检降级，额度未知"
     INSUFFICIENT = "余额可能不足"
     CALLBACK_FAILED = "完成回调失败"
+    RATIO_RESET = "每个凭证的并发比例必须在 (0, 1] 内，已使用默认值 1.0"
     INCOMPLETE_METADATA = "部分非必要资料缺失"
+    PROFILE_USER_TOTAL_MISSING = "普通月额度缺失，余额未知（PROFILE_USER_TOTAL_MISSING）"
 
 
 class Verification(Enum):
@@ -331,6 +333,7 @@ class VolumeTaskSnapshot:
     completed_bytes: int = 0
     total_bytes: Optional[int] = None
     result: Optional[VolumeResult] = None
+    filename: Optional[str] = None  # 只公开目标文件名，不包含本地目录。
 
     def __post_init__(self):
         _expect(self.volume, VolInfo)
@@ -338,6 +341,7 @@ class VolumeTaskSnapshot:
         _scalars(str, self.task_id, self.batch_id, self.phase)
         _scalars(int, self.completed_bytes)
         _optional(int, self.total_bytes)
+        _optional(str, self.filename)
         if self.result is not None:
             _expect(self.result, VolumeResult)
 

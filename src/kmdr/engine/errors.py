@@ -43,6 +43,7 @@ _HINTS = {
 # 只接受固定的解析位置和参数名；不能把服务器返回的字符串当作诊断标识。
 _DIAGNOSTICS = {
     41: {"num_workers", "queue_size", "history_limit", "retry", "format", "dest", "proxy", "callback", "selection", "min_interval"},
+    51: {"FILE_REQUEST_FAILED", "PART_REQUEST_FAILED", "PART_SIZE_MISMATCH", "FILE_IO_FAILED"},
     53: {
         "FOLLOW_TEXT_INVALID",
         "FOLLOW_ROWS_MISSING",

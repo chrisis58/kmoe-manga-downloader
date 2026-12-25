@@ -7,8 +7,8 @@ from aiohttp import web
 
 from examples.kmoe_offline import local_site
 from kmdr import engine as api
-from kmdr.engine import _exclusive
-from kmdr.engine._queries import DefaultAuthenticator, DefaultCataloger, DefaultLister
+from kmdr.engine._runtime import exclusive as _exclusive
+from kmdr.engine._site.queries import DefaultAuthenticator, DefaultCataloger, DefaultLister
 
 
 def test_public_query_calls_with_real_gateway_and_loopback(tmp_path, monkeypatch):

@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 
 from kmdr import engine as api
-from kmdr.engine import _config
-from kmdr.engine._queries import query_operation
-from tests.gateway.test_query_origins import BOOK, LOGIN, PROBE, PROFILE, UNKNOWN, _auth_request, memory
+from kmdr.engine._config import store as _config
+from kmdr.engine._site.queries import query_operation
+from tests.gateway.test_query_origins import BOOK, LOGIN, PROBE, PROFILE, SIGNED_IN, UNKNOWN, _auth_request, memory
 
 LEGACY = "https://mock.kmdr.invalid"
 PRIMARY_BUILTIN = "https://kxx.moe"
@@ -76,7 +76,13 @@ def test_historical_pool_mirror_is_not_an_application_credential_recipient(legac
         assert saved["base_url"] == LEGACY and saved["cred_pool"][0]["note"] == "测试备注" and set(saved) == OLD_FIELDS
     elif flow == "public":
         assert outcome == 44 and old == [("HEAD", PROBE, None, False), ("GET", BOOK, None, False)]
-        assert sum(form for _, _, _, form in trusted) == 1 and any(path == PROFILE for _, path, _, _ in trusted)
+        # 公开操作会为认证与目录分别匿名探测。表单、签发凭证、资料刷新后的身份不能混为一个标签。
+        assert trusted.count(("HEAD", PROBE, None, False)) == 2
+        login, profile, search = [request for request in trusted if request[0] != "HEAD"]
+        assert login == ("POST", LOGIN, None, True)
+        assert profile == ("GET", PROFILE, "fixture-issued", False)
+        assert search[1].startswith("/l/") and search == ("GET", search[1], SIGNED_IN, False)
+        assert len(trusted) == 5
         assert target.read_bytes() == raw
     else:
         assert outcome == (21, 44) and not trusted and target.read_bytes() == raw

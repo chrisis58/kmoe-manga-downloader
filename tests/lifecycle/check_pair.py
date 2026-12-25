@@ -17,7 +17,7 @@ async def run_role(role, shared_target, private_target, receive, report):
         raise ValueError("独立目标必须位于本角色的主目录且不能与共享目标重合")
 
     from kmdr import engine as api
-    from kmdr.engine import _exclusive
+    from kmdr.engine._runtime import exclusive as _exclusive
 
     # 竞争期间只查元数据，不能为核对内容自行打开共享文件。外层守卫保持生效。
     accesses = []

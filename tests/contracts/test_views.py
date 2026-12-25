@@ -2,16 +2,40 @@ import asyncio
 import json
 from dataclasses import FrozenInstanceError, asdict, dataclass, field, fields, is_dataclass, replace
 from enum import Enum
+from types import SimpleNamespace
 
 import pytest
 
 from examples.shared_models import sample_details
 from kmdr import engine as api
-from kmdr.core.encoder import SafeJSONEncoder
-from kmdr.core.structure import Credential, QuotaInfo
-from kmdr.engine._projection import account_view, config_view
+from kmdr.engine._accounts.credentials import CredentialStatus
+from kmdr.engine._accounts.projection import account_view
+from kmdr.engine._config.projection import config_view
 from kmdr.engine.errors import _failure_info
 from kmdr.kmoe.models import BookInfo, VolInfo
+
+
+def mutable_credential(token):
+    """故意提供可写的嵌套对象，验证投影不依赖存储层的不可变性。"""
+    return SimpleNamespace(
+        username="fixture",
+        cookies={"token": token},
+        status=CredentialStatus.ACTIVE,
+        nickname=None,
+        note=None,
+        order=1,
+        level=2,
+        quota_known=True,
+        quota_remaining=6,
+        vip_quota=None,
+        user_quota=SimpleNamespace(reset_day=1, total=8, used=2, remaining=6, unsynced_usage=0, update_at=None),
+    )
+
+
+def public_fields(value):
+    if isinstance(value, Enum):
+        return value.value
+    return {f.name: getattr(value, f.name) for f in fields(value) if not f.metadata.get("sensitive")}
 
 
 def check_public(value):
@@ -30,7 +54,9 @@ def check_public(value):
 
 
 def test_explicit_projections_detach_nested_secrets_and_quota():
-    raw = Credential("fixture", {"token": "secret-cookie"}, QuotaInfo(1, 8, 2), 2, vip_quota=QuotaInfo(1, 4, 1))
+    raw = mutable_credential("secret-cookie")
+    raw.vip_quota = SimpleNamespace(reset_day=1, total=4, used=1, remaining=3)
+    raw.quota_remaining = 9
     raw.note = {"credential": raw, "Authorization": "secret-header"}
     raw.reservation = 12345
     warnings = [api.Notice.REFRESH_FAILED]
@@ -39,6 +65,8 @@ def test_explicit_projections_detach_nested_secrets_and_quota():
     accounts = [view]
     result = api.AccountListResult(accounts, view.available_mb)
     raw.user_quota.unsynced_usage += 5
+    raw.user_quota.remaining -= 5
+    raw.quota_remaining = 1
     raw.vip_quota = None
     warnings.clear()
     accounts.clear()
@@ -67,7 +95,7 @@ def test_explicit_projections_detach_nested_secrets_and_quota():
 
 
 def test_nested_objects_cannot_replace_public_values():
-    raw = Credential("fixture", {"token": "secret-cookie"}, QuotaInfo(1, 8, 2), 2)
+    raw = mutable_credential("secret-cookie")
     with pytest.raises(TypeError, match="QuotaView"):
         replace(account_view(raw), user_quota=raw.user_quota)
     with pytest.raises(TypeError, match="AccountView"):
@@ -97,7 +125,8 @@ def test_request_repr_does_not_log_inputs():
         api.SetBaseUrlRequest("https://user:secret-password@site.invalid"),
     )
     assert "secret-" not in repr(requests)
-    assert "secret-" not in json.dumps(requests, cls=SafeJSONEncoder)
+    # 请求不是公开结果；独立调用方仍能按字段元数据过滤日志。
+    assert "secret-" not in json.dumps(requests, default=public_fields)
 
 
 @pytest.mark.parametrize(
@@ -168,17 +197,17 @@ def test_public_shapes_reject_hidden_mutable_data(expose):
 
 
 def test_public_quota_and_book_values_stay_detached_after_serialization():
-    raw = Credential("fixture", {"token": "private-demo"}, QuotaInfo(1, 8, 2), 2)
+    raw = mutable_credential("private-demo")
     account = account_view(raw)
     tags = ["示例"]
     book = replace(sample_details().book, tags=tags)
     page = api.CatalogPage((book,))
     results = (page, account, api.AccountListResult((account,), 6), api.QuotaCheck(4.0, 6))
-    initial = repr(results), json.dumps(results, cls=SafeJSONEncoder)
+    initial = repr(results), json.dumps(results, default=public_fields)
     raw.user_quota.used = 8
     raw.cookies.clear()
     tags.append("private-altered")
-    assert initial == (repr(results), json.dumps(results, cls=SafeJSONEncoder))
+    assert initial == (repr(results), json.dumps(results, default=public_fields))
     assert "private-" not in repr(initial) and page.books[0] is book
     for factory in (lambda: api.QuotaCheck(1, raw.user_quota), lambda: api.AccountListResult((), raw.user_quota)):
         with pytest.raises(TypeError):

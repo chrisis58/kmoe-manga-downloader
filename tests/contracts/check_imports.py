@@ -1,5 +1,6 @@
 """由 tests.offline 单独运行每个节点；不能用已导入旧应用的 pytest 进程代替。"""
 
+import asyncio
 import json
 import os
 import runpy
@@ -37,7 +38,7 @@ def test_import(first, capsys):
     assert Path(imported.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[2] / "src")
     check_models()
     assert not any(name.startswith(forbidden) for name in sys.modules)
-    assert {name for name in sys.modules if name.startswith("kmdr.core.")} <= {"kmdr.core.structure", "kmdr.core.error"}
+    assert {name for name in sys.modules if name.startswith("kmdr.core.")} <= {"kmdr.core.structure"}
     assert config.exists() == (first != "kmdr.kmoe.models")
     assert capsys.readouterr() == ("", "")
 
@@ -45,17 +46,22 @@ def test_import(first, capsys):
 def test_legacy_registration():
     assert Path.home() == Path(os.environ["KMDR_OFFLINE_ROOT"]) / "home" and "kmdr" not in sys.modules
     (Path.home() / ".kmdr").write_text(json.dumps({"base_url": SITE}), encoding="ascii")
-    import kmdr.module  # noqa: F401
-    from kmdr.core.bases import SESSION_MANAGER
+    import kmdr.main  # noqa: F401
 
-    # 先验证旧业务导入已完成注册，不能靠访问惰性导出补注册。
-    assert len(SESSION_MANAGER._modules) == 1
-    registered = SESSION_MANAGER._modules[0].cls
-    from kmdr.core import KmdrSessionManager
+    assert not any(name.startswith(("kmdr.engine", "kmdr.frontend", "rich")) for name in sys.modules)
+    from kmdr.engine import DefaultConfigurer, KmdrEngine
+    from kmdr.frontend.terminal.routes import CONFIGURER
 
-    assert registered is KmdrSessionManager and len(SESSION_MANAGER._modules) == 1
-    assert SESSION_MANAGER.get(Namespace())._sorter.sort()[0] == SITE
-    assert SESSION_MANAGER.get(Namespace(book_url="https://book.invalid/c/1.htm"))._sorter.sort()[:2] == ["https://book.invalid", SITE]
+    async def exercise():
+        async with KmdrEngine() as engine:
+            # 注册无需导入旧模块。书链不能改写已保存的镜像，也不能凭注册获得信任。
+            first = CONFIGURER.get(Namespace(), engine)
+            second = CONFIGURER.get(Namespace(book_url="https://book.invalid/c/1.htm"), engine)
+            assert first is second is engine.get(DefaultConfigurer)
+            assert (await first.read()).base_url == SITE
+
+    asyncio.run(exercise())
+    assert not any(name.startswith(("kmdr.module", "kmdr.core")) for name in sys.modules)
 
 
 @pytest.mark.parametrize("sample", ["shared_models", "engine_contracts"])

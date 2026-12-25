@@ -11,10 +11,11 @@ import pytest
 from aiohttp import ClientConnectionError, ClientHttpProxyError, ClientResponseError
 
 from kmdr import engine as api
-from kmdr.engine import _exclusive, _gateway
-from kmdr.engine._config import ConfigStore
-from kmdr.engine._connection import Connection
-from kmdr.engine._gateway import KmoeGateway, _TransientCommunicationError
+from kmdr.engine._config.store import ConfigStore
+from kmdr.engine._runtime import exclusive as _exclusive
+from kmdr.engine._site import gateway as _gateway
+from kmdr.engine._site.connection import Connection
+from kmdr.engine._site.gateway import KmoeGateway, _TransientCommunicationError
 from kmdr.kmoe.client import KmoeClient
 from kmdr.kmoe.errors import CommunicationError, SiteRejected
 
@@ -113,10 +114,11 @@ def install(monkeypatch, tmp_path):
         site = MemorySite(failures)
         delays, saves = [], []
 
-        async def open_memory(cls, origin, options, request_slots):
+        async def open_memory(cls, origin, options, request_slots, *, before_credentials):
             assert origin == SITE
             site.slots = request_slots
-            return Connection(site, KmoeGateway(KmoeClient(site, origin), request_slots=request_slots))
+            client = KmoeClient(site, origin, before_credentials=before_credentials)
+            return Connection(site, KmoeGateway(client, request_slots=request_slots))
 
         async def sleep(seconds):
             assert site.in_response == 0

@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from kmdr import engine as api
-from kmdr.engine import _engine, _exclusive
+from kmdr.engine._runtime import engine as _engine
+from kmdr.engine._runtime import exclusive as _exclusive
 
 pytestmark = pytest.mark.usefixtures("isolated_target")
 

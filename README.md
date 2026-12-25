@@ -2,7 +2,9 @@
 
 [![PyPI Downloads](https://static.pepy.tech/badge/kmoe-manga-downloader)](https://pepy.tech/projects/kmoe-manga-downloader) [![PyPI version](https://img.shields.io/pypi/v/kmoe-manga-downloader.svg)](https://pypi.org/project/kmoe-manga-downloader/) [![Unit Tests](https://github.com/chrisis58/kmdr/actions/workflows/unit-test.yml/badge.svg)](https://github.com/chrisis58/kmdr/actions/workflows/unit-test.yml) [![Validate Mirrors](https://github.com/chrisis58/kmoe-manga-downloader/actions/workflows/validate-mirrors.yml/badge.svg)](https://github.com/chrisis58/kmoe-manga-downloader/actions/workflows/validate-mirrors.yml) [![Interpretor](https://img.shields.io/badge/python-3.9+-blue)](https://www.python.org/) [![License](https://img.shields.io/badge/License-MIT-green)](https://github.com/chrisis58/kmdr/blob/main/LICENSE) [![GitHub stars](https://img.shields.io/github/stars/chrisis58/kmdr?style=social)](https://github.com/chrisis58/kmdr)
 
-`kmdr (Kmoe Manga Downloader)` 是一个 Python 终端应用，用于从 [Kmoe](https://kxx.moe/) 网站下载漫画。它支持在终端环境下的登录、下载指定漫画及其卷，并支持回调脚本执行。
+`kmdr` 可通过前台命令或 Python 异步接口查询 [Kmoe](https://kxx.moe/) 并下载指定卷。本文描述 2.0 开发版，已发布版本请查阅对应标签的文档。
+
+> **从 1.x 升级前**：用原版本收尾后台任务，停止所有旧进程，再打开同一份配置。2.0 不再提供后台任务、日志查询、`toolcall` 或 NDJSON；目前没有等价的进程间自动化入口。见[迁移和回退指南](docs/migration-2.0.md)。下方动图为旧版界面参考。
 
 <table style="min-width: 600px;">
   <tbody>
@@ -28,39 +30,16 @@
 ## ✨功能特性
 
 - **现代化终端界面**: 基于 [rich](https://github.com/Textualize/rich) 构建的终端用户界面（TUI），提供进度条和菜单等现代化、美观的交互式终端界面。
-- **凭证和配置管理**: 应用自动维护登录凭证和下载设置，实现一次配置、持久有效，提升使用效率。
-- **高效下载的性能**:  采用 `asyncio` 并发分片下载方式，充分利用网络带宽，显著加速单个大文件的下载速度。
-- **强大的高可用性**: 内置自动重试与断点续传机制，无惧网络中断，确保下载任务在不稳定环境下依然能够成功。
-- **灵活的自动化接口**: 支持在每个文件下载成功后自动执行自定义回调脚本，轻松集成到自动化工作流中。
-- **AI 原生适配**: 代码层面深度集成 `toolcall` 模式以获取结构化输出，并适配长耗时下载任务。
+- **账号与配置**：保存登录状态和下载设置，按需刷新凭证池中的额度与状态。
+- **下载**：可预览、并发下载、按来源能力续传。已存在的目标会跳过。
+- **Python 调用**：在一个引擎内查询、规划、交错提交多批，分别观察、等待或取消。见[无终端预览](examples/engine_preview.py)和[批次调用](docs/migration-2.0.md#进程内调用)。
 
 > [!IMPORTANT]
 > 受服务端限制，普通用户使用默认的方式一进行下载时暂时无法进行分片下载以及断点重试。
 
-## 🖼️ 使用场景
-
-- **通用的加速体验**: 采用并发分片下载方式，充分地利用不同类型用户的网络带宽，提升数据传输效率，从而有效缩短下载的等待时间。
-- **灵活部署与远程控制**: 支持在远端服务器或 NAS 上运行，可以在其他设备（PC、平板）上浏览，而通过简单的命令触发远程下载任务，实现浏览与存储的分离。
-- **智能化自动追新**: 应用支持识别重复内容，可配合定时任务实等现无人值守下载最新的内容，轻松打造时刻保持同步的个人资料库。
-- **AI 智能体操作**: 不懂命令行也没关系——通过 [Claw](https://openclaw.ai/) 等智能体，用自然语言描述你想看的内容，搜索、下载全自动完成，例如：
-
-  ```
-  从 ClawHub 安装 SKILL https://clawhub.ai/chrisis58/skills/kmdr
-  然后帮我下载川柳少女的前三卷
-  ```
-
-<div align="center">
-  <a href="https://clawhub.ai/chrisis58/skills/kmdr">
-    <img src="https://img.shields.io/badge/Get%20from-ClawHub-orange?style=for-the-badge&logo=claudecode" alt="Get from ClawHub">
-  </a>
-</div>
-
-> [!NOTE]
-> SKILL 功能目前处于 alpha 阶段，正在持续完善中。欢迎通过 [GitHub Issues](https://github.com/chrisis58/kmdr/issues) 提交使用反馈和改进建议。
-
 ## 🛠️安装应用
 
-你可以通过 PyPI 使用 `pip` 进行安装：
+Python 3.9–3.14。要体验当前分支，在仓库根目录运行 `python -m pip install .`。要安装 PyPI 已发布版本：
 
 ```bash
 pip install kmoe-manga-downloader
@@ -73,12 +52,11 @@ pip install kmoe-manga-downloader
 首先需要登录 `kmoe` 并保存登录状态（Cookie）。
 
 ```bash
-kmdr login -u <your_username> -p <your_password>
-# 或者
-kmdr login -u <your_username>
+kmdr login -u USERNAME
+kmdr search "书名"
 ```
 
-第二种方式会在程序运行时获取登录密码，此时你输入的密码**不会显示**在终端中。
+把 `USERNAME` 换成你的账号。按提示输入密码时不会回显。显式 `-p` 可能把密码写入命令历史或进程列表。
 
 如果登录成功，会同时显示当前登录用户及配额。
 
@@ -87,6 +65,8 @@ kmdr login -u <your_username>
 你可以通过以下命令下载指定书籍或卷：
 
 ```bash
+# 先预览。仍会访问站点验证身份和读取详情，不会取下载链接或保存正文。
+kmdr download -l https://kxx.moe/c/50076.htm -v 1-3 --explain
 # 在当前目录下载第一、二、三卷
 kmdr download --dest . --book-url https://kxx.moe/c/50076.htm --volume 1,2,3
 # 下面命令的功能与上面相同
@@ -109,13 +89,13 @@ kmdr download -d path/to/destination -l https://kxx.moe/c/50076.htm -t extra -v 
 - `-f`, `--format`: 卷格式，`epub`（默认）；`mobi`
 - `-p`, `--proxy`: 代理服务器地址
 - `-r`, `--retry`: 下载失败时的重试次数，默认为 3
-- `-c`, `--callback`: 下载完成后的回调脚本（使用方式详见 [4. 回调函数](https://github.com/chrisis58/kmoe-manga-downlaoder?tab=readme-ov-file#4-%E5%9B%9E%E8%B0%83%E5%87%BD%E6%95%B0)）
+- `-c`, `--callback`: 新文件完成后的本地命令（见[回调函数](#4-回调函数)的安全提示）
 - `-m`, `--method`: 选择不同的下载方式，详情参考官网，`1`: 方式一（默认）；`2`: 方式二
 - `--num-workers`: 最大下载并发数量，默认为 8
 - `-P`, `--use-pool`: 启用凭证池进行下载 ![V1.3.0+](https://img.shields.io/badge/v1.3.0%2B-blue?style=flat-square)
 
 > [!TIP]
-> 完整的参数说明可以从 `help` 指令中获取。
+> 用 `kmdr --help` 和 `kmdr download --help` 查看参数。`--mode log` 是前台文本输出，不是后台任务。
 
 ### 3. 查看账户状态
 
@@ -127,28 +107,28 @@ kmdr status
 
 ### 4. 回调函数
 
-你可以设置一个回调函数，下载完成后执行。回调可以是任何你想要的命令：
+每个新发布的文件触发一次回调。已存在或重复的目标不触发；回调出错会报告警告，不会删除已完成的文件。
 
 ```bash
 kmdr download -d path/to/destination --book-url https://kxx.moe/c/50076.htm -v 1-3 \
-	--callback "echo '{b.name} {v.name} downloaded!' >> ~/kmdr.log"
+	--callback "echo downloaded"
 ```
 
-> [!TIP]
-> 字符串模板会直接朴素地替换，卷名或者书名可能会包含空格，推荐使用引号包含避免出现错误。
+> [!WARNING]
+> 回调在本机 shell 中执行，模板没有 shell 转义。书名、卷名等来自远端，简单加引号也可能导致命令注入。只用可信的固定命令，不要插入不可信内容。已保存的回调同样会执行，可先用 `kmdr config --unset callback` 移除。
 
 `{b.name}, {v.name}` 会被分别替换为书籍和卷的名称。常用参数：
 
 | 变量名   | 描述           |
 | -------- | -------------- |
 | v.name   | 卷的名称       |
-| v.page   | 卷的页数       |
+| v.pages  | 卷的页数       |
 | v.size   | 卷的文件大小   |
 | b.name   | 对应漫画的名字 |
 | b.author | 对应漫画的作者 |
 
 > [!TIP]
-> 完整的可用参数请参考 [structure.py](https://github.com/chrisis58/kmoe-manga-downloader/blob/6c47d37eb29ed0a38b461b6fde24c247725f3c0d/src/kmdr/core/structure.py#L13-L46) 中关于 `VolInfo` 的定义。
+> 完整字段见[书卷模型](src/kmdr/kmoe/models.py)。
 
 ### 5. 持久化配置
 
@@ -156,7 +136,7 @@ kmdr download -d path/to/destination --book-url https://kxx.moe/c/50076.htm -v 1
 
 ```bash
 kmdr config --set proxy=http://localhost:7890 dest=/path/to/destination
-kmdr config -s num_workers=5 "callback=echo '{b.name} {v.name} downloaded!' >> ~/kmdr.log"
+kmdr config -s num_workers=5 retry=2
 ```
 
 只需要配置一次即可对之后的所有的下载指令生效。
@@ -219,7 +199,7 @@ kmdr download -l https://kxx.moe/c/50076.htm -v 1-5 --use-pool
 ```
 
 > [!NOTE]
-> 目前只有下载**方式一**支持故障转移。
+> 方式一（Refer）和方式二（Direct）都可搭配 `-P`。只有账号失效、额度限制或不可分配时才尝试其他账号；普通传输错误不会换号。备用账号成功不会切换默认登录。
 
 <details>
 <summary>展开以查看完整调度流程图</summary>
@@ -235,7 +215,7 @@ graph TB
     Start([开始下载]) --> Sticky[优先使用默认的凭证]
     
     Sticky -- 成功 --> Success
-    Sticky -- 失败/跳过 --> Order0
+    Sticky -- 失效或额度不足 --> Order0
     
     subgraph Scheduler [按 Order 值从小到大尝试]
         direction TB
@@ -278,7 +258,7 @@ kmdr config --base-url https://mox.moe
 kmdr config -b https://mox.moe
 ```
 
-你可以参考 [镜像目录](./mirror/mirrors.json) 来选择合适的镜像源，如果你发现部分镜像源过时或者有缺失，欢迎贡献你的内容！
+**保存镜像是授信操作。** 除内置站点外，只有你明确设置并成功保存的当前镜像可接收应用凭证。核实协议、主机、端口再操作。旧配置中的自定义地址只表示偏好，书籍链接、跳转和探测成功都不授信。不要向陌生站点发送密码或 Cookie。
 
 ## ⚠️ 声明
 

@@ -12,10 +12,10 @@ import pytest
 from aiohttp import ClientSession
 
 from kmdr import engine as api
-from kmdr.engine import _exclusive
-from kmdr.engine._connection import Connection
-from kmdr.engine._gateway import KmoeGateway
-from kmdr.engine._queries import query_operation
+from kmdr.engine._runtime import exclusive as _exclusive
+from kmdr.engine._site.connection import Connection
+from kmdr.engine._site.gateway import KmoeGateway
+from kmdr.engine._site.queries import query_operation
 from kmdr.kmoe.client import KmoeClient
 
 CONFIGURED = "https://chosen.invalid:9443"
@@ -110,9 +110,10 @@ def memory(monkeypatch, tmp_path):
         async def no_network(*args, **kwargs):
             pytest.fail("可信来源回归只使用内存站点")
 
-        async def open_memory(cls, origin, options, request_slots):
+        async def open_memory(cls, origin, options, request_slots, *, before_credentials):
             site.opens[origin] += 1
-            return Connection(site, KmoeGateway(KmoeClient(site, origin), request_slots=request_slots))
+            client = KmoeClient(site, origin, before_credentials=before_credentials)
+            return Connection(site, KmoeGateway(client, request_slots=request_slots))
 
         monkeypatch.setattr(ClientSession, "_request", no_network)
         monkeypatch.setattr(Connection, "open", classmethod(open_memory))
@@ -132,6 +133,41 @@ def memory(monkeypatch, tmp_path):
 
 def _auth_request():
     return api.AuthRequest("fiction", "placeholder", auto_save=False)
+
+
+@pytest.mark.parametrize("step", ["login", "profile", "restricted", "volumes"])
+def test_switch_during_request_revokes_custom_origin_before_next_send(memory, step):
+    site = memory()
+    dispatch = site.request
+
+    async def exercise():
+        async with api.KmdrEngine() as engine:
+            revoked = []
+
+            @asynccontextmanager
+            async def request(method, url, **kwargs):
+                async with dispatch(method, url, **kwargs) as response:
+                    identity = bool(kwargs.get("cookies"))
+                    if (step, url.path, identity) in {
+                        ("login", PROBE, False),
+                        ("profile", LOGIN, False),
+                        ("restricted", BOOK, False),
+                        ("volumes", BOOK, True),
+                    }:
+                        changed = await engine.get(api.DefaultConfigurer).set_base_url(api.SetBaseUrlRequest(BUILTIN))
+                        assert changed.changed and not changed.warnings
+                        revoked.append(len(site.calls))
+                    yield response
+
+            site.request = request
+            with pytest.raises(api.BusinessError) as blocked:
+                if step in ("login", "profile"):
+                    await engine.get(api.DefaultAuthenticator).authenticate(_auth_request())
+                else:
+                    await _query(engine, "public", CONFIGURED + BOOK)
+            assert blocked.value.code == (21 if step == "login" else 51) and revoked == [len(site.calls)]
+
+    asyncio.run(exercise())
 
 
 async def _query(engine, flow, link, *, expected=None):
@@ -347,7 +383,10 @@ def test_config_change_takes_effect_on_next_selection_even_on_a_cached_gateway(m
                     assert blocked.value.code == 44 and not previous.done()
                     assert [identity for _, path, identity, _ in site.for_site(CONFIGURED) if path == BOOK] == [None]
                     release.set()
-                    assert (await asyncio.wait_for(previous, 2)).book.url == old_request.url
+                    # 请求已开始不等于凭证已发出。探测期间撤权的旧来源也只能匿名访问。
+                    with pytest.raises(api.BusinessError) as revoked:
+                        await asyncio.wait_for(previous, 2)
+                    assert revoked.value.code == 44
                     # 同一个先前陌生的来源收到明确配置后，下一次操作才授权。
                     await _query(engine, "bound", f"{UNKNOWN}{BOOK}")
                 finally:
@@ -357,5 +396,5 @@ def test_config_change_takes_effect_on_next_selection_even_on_a_cached_gateway(m
 
     asyncio.run(run())
     assert site.opens == {CONFIGURED: 1, UNKNOWN: 1}
-    assert [identity for _, path, identity, _ in site.for_site(CONFIGURED) if path == BOOK] == [None, None, SIGNED_IN]
+    assert [identity for _, path, identity, _ in site.for_site(CONFIGURED) if path == BOOK] == [None, None]
     assert [identity for _, path, identity, _ in site.for_site(UNKNOWN) if path == BOOK] == [None, SIGNED_IN]

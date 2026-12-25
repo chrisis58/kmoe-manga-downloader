@@ -1,30 +1,30 @@
 """验证辅助流程失败时下载继续，核心数据损坏时仍明确报错。"""
 
 import asyncio
-import json
-from argparse import Namespace
-from dataclasses import asdict
+from dataclasses import replace
 from io import StringIO
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 import pytest
 from rich.console import Console
-from rich.progress import Progress
 
 from kmdr import __version__
-from kmdr.core.error import HtmlResolveError, LoginError, QuotaExceededError, RangeNotSupportedError
-from kmdr.core.pool import CredentialPool, PooledCredential
-from kmdr.core.structure import BookInfo, Credential, CredentialStatus, QuotaInfo, VolInfo, VolumeType
-from kmdr.module.authenticator import utils as auth_utils
-from kmdr.module.authenticator.CookieAuthenticator import CookieAuthenticator
-from kmdr.module.cataloger.FollowedCataloger import FollowedCataloger
-from kmdr.module.downloader import download_utils
-from kmdr.module.downloader.FailoverDownloader import FailoverDownloader
-from kmdr.module.lister import utils as lister_utils
-from kmdr.module.pool.PoolLister import PoolLister
+from kmdr import engine as api
+from kmdr.engine._accounts.credentials import CredentialSnapshot, CredentialStatus
+from kmdr.engine._accounts.pool import CredentialPool
+from kmdr.engine._config import store as _config
+from kmdr.engine._config.store import _member, _record
+from kmdr.engine._site.gateway import KmoeGateway
+from kmdr.engine._transfer import files as _transfer
+from kmdr.engine._transfer.request import FileRequest
+from kmdr.frontend.terminal.output import error_text, preview_text
+from kmdr.kmoe.client import DownloadSource, KmoeClient
+from kmdr.kmoe.errors import CommunicationError, ResponseParseError, SiteRejected
+from kmdr.kmoe.models import BookInfo, VolInfo, VolumeType
+from tests.callers.fixtures import credential, gateway, install_site, profile, store
+from tests.offline_support import SITE, MockSite, mock_response
 
 PROFILE = """
 <script>var unrelated = 1;</script>
@@ -39,205 +39,229 @@ BOOK_PAGE = '<font class="text_bglight_big">测试书籍</font><input name="book
 VOLUME_ROW = ["vol-id", "0", "0", "單行本", "1", "第一卷", "20", "", "", "", "", "10"]
 BOOK = BookInfo("1", "测试书籍", "/c/1.htm", "", "", "")
 VOLUME = VolInfo("vol-id", "无", False, VolumeType.VOLUME, 1, "第一卷", 20, 10.0)
+DETAILS = api.BookDetails(BOOK, (VOLUME,))
 
 
-def credential(username="user", total=100.0, known=True):
-    return Credential(username, {"token": "test"}, QuotaInfo(1, total, 0.0, update_at=0), 2, quota_known=known)
-
-
-def http_session(html="", data=None):
-    response = MagicMock()
-    response.history = []
-    response.cookies = {}
+def protocol(html="", data=None, *, status=200, headers=None):
+    session = MagicMock()
+    response = session.request.return_value.__aenter__.return_value
+    response.status, response.headers, response.cookies = status, headers or {}, {}
     response.text = AsyncMock(return_value=html)
     response.json = AsyncMock(return_value=data)
-    context = MagicMock()
-    context.__aenter__ = AsyncMock(return_value=response)
-    session = MagicMock()
-    session.get.return_value = context
-    return session, response
+    return KmoeClient(session, SITE), session
 
 
 def test_status_reads_all_scripts():
-    session, _ = http_session(PROFILE)
-    cred = asyncio.run(auth_utils.check_status(session, MagicMock(), "user", {}))
-    assert cred.level == 2
-    assert cred.quota_known
-    assert cred.quota_remaining == 90
+    client, _ = protocol(PROFILE)
+    cred = CredentialSnapshot({}).verified(asyncio.run(client.account(cookies={})))
+    assert cred.level == 2 and cred.quota_known and cred.quota_remaining == 90
 
 
 @pytest.mark.parametrize("html", ["<html>不完整页面</html>", PROFILE.replace("user_level = 2", "user_level = unknown")])
 def test_optional_profile_fields_do_not_abort(html):
-    session, _ = http_session(html)
-    cred = asyncio.run(auth_utils.check_status(session, MagicMock(), "user", {"token": "test"}))
-    assert cred.cookies == {"token": "test"}
-    assert cred.status == CredentialStatus.ACTIVE
-    if "不完整" in html:
-        assert not cred.quota_known
-        assert cred.quota_remaining == 0
+    async def run():
+        client, _ = protocol(html)
+        accounts, _ = store(login=CredentialSnapshot({"token": "test"}, "user"))
+        site = KmoeGateway(client, request_slots=asyncio.Semaphore(1))
+        result = await accounts.authenticate(api.AuthRequest(for_download=True), site)
+        cred = accounts.snapshot(result.account)
+        assert cred.cookies == {"token": "test"} and cred.status is CredentialStatus.ACTIVE
+        if "不完整" in html:
+            assert not cred.quota_known and cred.quota_remaining == 0
+            assert result.verification is api.Verification.DEGRADED
+            with pytest.raises(api.BusinessError) as failed:
+                await accounts.status(accounts.current(), site)
+            assert failed.value.code == 53
+        else:
+            assert result.verification is api.Verification.ONLINE and cred.quota_remaining == 90
+
+    asyncio.run(run())
 
 
 def test_login_redirect_still_fails():
-    session, response = http_session()
-    response.history = [SimpleNamespace(status=302)]
-    response.url = "https://example.com/login.php"
-    with pytest.raises(LoginError):
-        asyncio.run(auth_utils.check_status(session, MagicMock(), "user", {}))
+    client, _ = protocol(status=302, headers={"Location": "/login.php"})
+    with pytest.raises(SiteRejected) as error:
+        asyncio.run(client.account(cookies={}))
+    assert error.value.code == "COOKIE_EXPIRED"
 
 
 @pytest.mark.parametrize("command", ["download", "status"])
-@pytest.mark.parametrize("error", [aiohttp.ClientConnectionError("断线"), asyncio.TimeoutError(), LoginError("登录失效")])
-def test_cookie_fallback_only_for_download_and_recoverable_errors(monkeypatch, command, error):
-    authenticator = CookieAuthenticator(command=command)
-    authenticator._configurer = SimpleNamespace(cookie={"token": "test"}, config=SimpleNamespace(username="user", cred_pool=[]))
-    authenticator._session = MagicMock()
-    monkeypatch.setattr(auth_utils, "check_status", AsyncMock(side_effect=error))
-    if command == "status" or isinstance(error, LoginError):
-        with pytest.raises(type(error)):
-            asyncio.run(authenticator._authenticate())
-    else:
-        cred = asyncio.run(authenticator._authenticate())
-        assert cred.cookies == {"token": "test"}
-        assert not cred.quota_known
+@pytest.mark.parametrize("error", [aiohttp.ClientConnectionError("断线"), asyncio.TimeoutError(), SiteRejected("COOKIE_EXPIRED", "登录失效")])
+def test_cookie_fallback_only_for_download_and_recoverable_errors(monkeypatch, tmp_path, command, error):
+    client = install_site(monkeypatch, tmp_path, credential())
+    protocol_client, session = protocol()
+    session.request.side_effect = error
+    client.account = protocol_client.account
+
+    async def run():
+        async with api.KmdrEngine() as engine:
+            if command == "status":
+                operation = engine.get(api.DefaultAccountManager).status(api.StatusRequest())
+            else:
+                operation = engine.get(api.DefaultAuthenticator).authenticate(api.AuthRequest(for_download=True))
+            if command == "status" or isinstance(error, SiteRejected):
+                with pytest.raises(api.BusinessError) as failure:
+                    await operation
+                assert failure.value.code == (21 if isinstance(error, SiteRejected) else 51)
+            else:
+                result = await operation
+                assert result.verification is api.Verification.DEGRADED and not result.view.quota_known
+                assert (await engine._context.accounts()).snapshot(result.account).cookies == credential().cookies
+
+    asyncio.run(run())
 
 
-def test_credential_save_failure_does_not_abort_authentication(monkeypatch):
-    authenticator = CookieAuthenticator(command="download")
-    authenticator._configurer = MagicMock()
-    authenticator._configurer.save_credential.side_effect = OSError("只读目录")
-    cred = credential()
-    monkeypatch.setattr(authenticator, "_authenticate", AsyncMock(return_value=cred, __name__="_authenticate"))
-    assert asyncio.run(authenticator.authenticate()) is cred
+def test_credential_save_failure_does_not_abort_authentication(monkeypatch, tmp_path):
+    install_site(monkeypatch, tmp_path, credential())
+    monkeypatch.setattr(_config, "_write", Mock(side_effect=OSError("只读目录")))
+
+    async def run():
+        async with api.KmdrEngine() as engine:
+            result = await engine.get(api.DefaultAuthenticator).authenticate(api.AuthRequest(for_download=True))
+            assert result.warnings == (api.Notice.SAVE_FAILED,) and result.verification is api.Verification.ONLINE
+            assert (
+                result.view.available_mb == 90
+                and (await engine._context.accounts()).capture(result.account).credential.cookies == credential().cookies
+            )
+
+    asyncio.run(run())
 
 
 def test_unknown_quota_survives_config_roundtrip_and_reservation():
-    cred = Credential.from_dict(asdict(credential(total=0, known=False)))
+    cred = _member(_record(credential(total=0, used=0, known=False)))
     assert not cred.quota_known
-    pooled = PooledCredential(cred)
-    with pooled.quota_transaction(10) as finalize:
-        assert finalize is not None
-        finalize(True)
-    assert pooled.reserved == 0
-    assert cred.user_quota.unsynced_usage == 10
+    accounts, _ = store(cred)
+    pool = CredentialPool(accounts)
+    (member,) = pool.members()
+    handle = pool.reserve(member, 10)
+    assert handle is not None and pool.available(member) is None
+    handle.commit()
+    assert pool.reserved(member) == 0
+    assert accounts.snapshot(member).user_quota.unsynced_usage == 10
 
 
 def test_old_config_defaults_to_known_quota():
-    data = asdict(credential())
+    data = _record(credential())
     del data["quota_known"]
-    assert Credential.from_dict(data).quota_known
+    assert _member(data).quota_known
 
 
 def test_pool_refresh_updates_quota_certainty_and_vip_membership():
-    pooled = PooledCredential(credential(total=0, known=False))
-    vip = credential()
-    vip.vip_quota = QuotaInfo(1, 500.0, 0.0)
-    pooled.update_cred(vip, force=True)
-    assert pooled.inner.quota_known
-    assert pooled.inner.is_vip
-    pooled.update_cred(credential(), force=True)
-    assert not pooled.inner.is_vip
+    async def run():
+        accounts, _ = store(credential(total=0, used=0, known=False))
+        (ref,) = accounts.members()
+        client = gateway("user")
+        for vip in (True, False):
+            client.account_for.return_value = profile("user", vip=vip)
+            assert await accounts.refresh_member(ref, client, needed=None, abort_batch=asyncio.Event()) == ()
+            current = accounts.snapshot(ref)
+            assert current.quota_known and (current.vip_quota is not None) is vip
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(
-    "error", [HtmlResolveError("页面变化", code="TEST_PARSE_FAILURE"), aiohttp.ClientConnectionError("断线"), LoginError("失效")]
+    "error", [ResponseParseError("PROFILE_RESPONSE_INVALID", "页面变化"), CommunicationError("断线"), SiteRejected("COOKIE_EXPIRED", "失效")]
 )
-def test_pool_refresh_only_invalidates_login_errors(monkeypatch, error):
-    lister = PoolLister()
-    cred = credential()
-    monkeypatch.setattr(auth_utils, "check_status", AsyncMock(side_effect=error))
-    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-    asyncio.run(lister._check_and_update_single(MagicMock(), cred, MagicMock()))
-    assert cred.status == (CredentialStatus.INVALID if isinstance(error, LoginError) else CredentialStatus.ACTIVE)
-    assert cred.user_quota.total == 100
+def test_pool_refresh_only_invalidates_login_errors(monkeypatch, tmp_path, error):
+    client = install_site(monkeypatch, tmp_path, credential())
+    client.account.side_effect = error
+
+    async def run():
+        async with api.KmdrEngine() as engine:
+            refreshed = await engine.get(api.DefaultAccountManager).refresh(api.AccountListRequest())
+            (view,) = refreshed.accounts
+            assert view.status == ("invalid" if isinstance(error, SiteRejected) else "active")
+            assert view.user_quota.total_mb == 100 and view.warnings == (api.Notice.REFRESH_FAILED,)
+
+    asyncio.run(run())
 
 
-def failover_for(monkeypatch, credentials):
-    configurer = MagicMock()
-    configurer.config.cred_pool = credentials
-    pool = CredentialPool(configurer)
-    with patch("asyncio.Semaphore", return_value=MagicMock()):
-        downloader = FailoverDownloader(method=2)
-    downloader._configurer = configurer
-    downloader._session = MagicMock()
-    monkeypatch.setattr("kmdr.core.context._lazy_cred_pool", pool)
-    downloader._delegate = SimpleNamespace(_download=AsyncMock())
-    return downloader, pool
+async def failover(monkeypatch, tmp_path, *, known, rejected=False, save_error=False):
+    first = credential("first", total=0, used=0, known=known)
+    first = replace(first, user_quota=replace(first.user_quota, update_at=0))
+    members = (first,) if save_error else (first, credential("second"))
+    site = install_site(monkeypatch, tmp_path, *members)
+    site.account.side_effect = ResponseParseError("PROFILE_RESPONSE_INVALID", "页面变化")
+    attempts = []
+    async with api.KmdrEngine() as engine:
+        accounts = await engine._context.accounts()
+        auth = await engine.get(api.CachedAuthenticator).authenticate(api.AuthRequest())
+        if save_error:
+            monkeypatch.setattr(_config, "_write", Mock(side_effect=OSError("只读目录")))
+            change = await accounts.update(api.UpdateAccountRequest("first", note="新备注"))
+            assert change.warnings == (api.Notice.SAVE_FAILED,)
+
+        async def transfer(self, task, context):
+            attempts.append(accounts.snapshot(context.account).username)
+            if rejected and attempts == ["first"]:
+                raise api.BusinessError(22)
+            context.confirm_usage()
+            return api.VolumeResult(task.volume, api.VolumeState.COMPLETED, task.task_id)
+
+        monkeypatch.setattr(api.DirectDownloader, "_download_volume", transfer)
+        downloader = engine.get(api.FailoverDirectDownloader)
+        plan = await downloader.plan(auth.account, DETAILS, api.VolumeSelection(), api.DownloadOptions(dest=str(tmp_path)))
+        if not known:
+            assert not plan.view.check.quota_known and not plan.view.check.insufficient
+        if save_error:
+            assert api.Notice.SAVE_FAILED in plan.view.warnings
+        receipt = await downloader.submit(plan)
+        result = await downloader.wait(receipt.batch_id)
+        assert result.state is api.BatchState.SUCCEEDED and result.summary.completed == 1
+        assert site.account.await_count > 0
+        return attempts, accounts.snapshot(accounts.members()[0]).status
 
 
-def test_refresh_failure_does_not_block_next_pool_candidate(monkeypatch):
-    first, second = credential("first", total=0), credential("second")
-    downloader, _ = failover_for(monkeypatch, [first, second])
-    monkeypatch.setattr(auth_utils, "check_status", AsyncMock(side_effect=HtmlResolveError("页面变化", code="TEST_PARSE_FAILURE")))
-    asyncio.run(downloader._download(first, BOOK, VOLUME))
-    assert downloader._delegate._download.await_args.args[0] is second
-    assert first.status == CredentialStatus.ACTIVE
+def test_refresh_failure_does_not_block_next_pool_candidate(monkeypatch, tmp_path):
+    attempts, status = asyncio.run(failover(monkeypatch, tmp_path, known=True))
+    assert attempts == ["second"] and status is CredentialStatus.ACTIVE
 
 
-def test_server_quota_error_still_switches_accounts_when_refresh_fails(monkeypatch):
-    first, second = credential("first", total=0, known=False), credential("second")
-    downloader, _ = failover_for(monkeypatch, [first, second])
-    downloader._delegate._download.side_effect = [QuotaExceededError("额度不足"), None]
-    monkeypatch.setattr(auth_utils, "check_status", AsyncMock(side_effect=HtmlResolveError("页面变化", code="TEST_PARSE_FAILURE")))
-    asyncio.run(downloader._download(first, BOOK, VOLUME))
-    assert downloader._delegate._download.await_count == 2
-    assert first.status == CredentialStatus.QUOTA_EXCEEDED
+def test_server_quota_error_still_switches_accounts_when_refresh_fails(monkeypatch, tmp_path):
+    attempts, status = asyncio.run(failover(monkeypatch, tmp_path, known=False, rejected=True))
+    assert attempts == ["first", "second"] and status is CredentialStatus.QUOTA_EXCEEDED
 
 
-def test_unknown_quota_and_pool_save_failure_do_not_block_download(monkeypatch):
-    cred = credential(total=0, known=False)
-    downloader, _ = failover_for(monkeypatch, [cred])
-    downloader._configurer.update.side_effect = OSError("只读目录")
-    monkeypatch.setattr(auth_utils, "check_status", AsyncMock(side_effect=HtmlResolveError("页面变化", code="TEST_PARSE_FAILURE")))
-    monkeypatch.setattr("kmdr.module.downloader.base.Confirm.ask", MagicMock(side_effect=AssertionError("未知额度不应询问余额不足")))
-    asyncio.run(downloader.download(cred, BOOK, [VOLUME]))
-    downloader._delegate._download.assert_awaited_once()
+def test_unknown_quota_and_pool_save_failure_do_not_block_download(monkeypatch, tmp_path):
+    attempts, _ = asyncio.run(failover(monkeypatch, tmp_path, known=False, save_error=True))
+    assert attempts == ["first"]
 
 
 @pytest.mark.parametrize("value", ["", ' value=""'])
 def test_missing_book_id_is_core_failure(value):
-    session, _ = http_session(BOOK_PAGE.replace(' value="1"', value))
-    with pytest.raises(HtmlResolveError):
-        asyncio.run(lister_utils.extract_book_info_and_volumes(session, "/c/1.htm"))
+    client, _ = protocol(BOOK_PAGE.replace(' value="1"', value))
+    with pytest.raises(ResponseParseError) as failure:
+        asyncio.run(client.book_details(BOOK.url))
+    assert failure.value.code == "BOOK_ID_VALUE_INVALID"
 
 
 @pytest.mark.parametrize(
-    "call",
-    [
-        'Kmoe.book("hash")',
-        'Kmoe.book( dispBook, "hash" );',
-        "Kmoe.book(dispBook, 'hash')",
-        'Kmoe.book(dispBook, getHash("hash"))',
-    ],
+    "call", ['Kmoe.book("hash")', 'Kmoe.book( dispBook, "hash" );', "Kmoe.book(dispBook, 'hash')", 'Kmoe.book(dispBook, getHash("hash"))']
 )
 def test_book_hash_call_formats(call):
-    """兼容 Kmoe.book 调用参数形式的变化。"""
-    session, _ = http_session(BOOK_PAGE.replace('Kmoe.book("hash")', call), {"voldata": [VOLUME_ROW]})
-    asyncio.run(lister_utils.extract_book_info_and_volumes(session, "/c/1.htm"))
-    requested = [call.args[0] if call.args else call.kwargs.get("url") for call in session.get.call_args_list]
-    assert "/data_book.php?h=hash" in requested
+    client, session = protocol(BOOK_PAGE.replace('Kmoe.book("hash")', call), {"voldata": [VOLUME_ROW]})
+    asyncio.run(client.book_details(BOOK.url))
+    assert session.request.call_args.args[1].path_qs == "/data_book.php?h=hash"
 
 
 def test_parse_error_suggests_prefilled_issue_link():
-    """错误提示中的 Issue 链接应预填版本号与错误标识，用户点击后可直接提交。"""
-    error = HtmlResolveError("测试解析失败", code="TEST_PARSE_FAILURE")
-    text = str(error)
+    text = error_text(api.BusinessError(53, diagnostic="BOOK_ID_VALUE_INVALID").info)
     assert "感谢" in text
-    link = text.splitlines()[-1]
-    parsed = urlparse(link)
+    parsed = urlparse(text.splitlines()[-1])
     query = parse_qs(parsed.query)
-
     assert parsed.path.endswith("/issues/new")
     assert query["template"] == ["page_structure_change.yml"]
     assert "title" not in query
     assert query["app-version"] == [__version__]
-    assert query["error-output"] == ["TEST_PARSE_FAILURE"]
+    assert query["error-output"] == ["BOOK_ID_VALUE_INVALID"]
 
 
 @pytest.mark.parametrize("data", [[], {}, {"voldata": "wrong"}, {"voldata": [["id"]]}, {"voldata": [VOLUME_ROW[:4] + ["bad"] + VOLUME_ROW[5:]]}])
 def test_invalid_volume_data_is_core_failure(data):
-    session, _ = http_session(BOOK_PAGE, data)
-    with pytest.raises(HtmlResolveError):
-        asyncio.run(lister_utils.extract_book_info_and_volumes(session, "/c/1.htm"))
+    client, _ = protocol(BOOK_PAGE, data)
+    with pytest.raises(ResponseParseError):
+        asyncio.run(client.book_details(BOOK.url))
 
 
 @pytest.mark.parametrize(
@@ -247,38 +271,38 @@ def test_invalid_volume_data_is_core_failure(data):
 def test_volume_diagnostics_identify_the_invalid_field(field, code):
     row = list(VOLUME_ROW)
     row[field] = ""
-    session, _ = http_session(BOOK_PAGE, {"voldata": [row]})
-    with pytest.raises(HtmlResolveError) as exc_info:
-        asyncio.run(lister_utils.extract_book_info_and_volumes(session, "/c/1.htm"))
-    assert exc_info.value.parse_code == code
-    assert f"字段 {field}" in exc_info.value.message
-    assert code in str(exc_info.value)
+    client, _ = protocol(BOOK_PAGE, {"voldata": [row]})
+    with pytest.raises(ResponseParseError) as exc_info:
+        asyncio.run(client.book_details(BOOK.url))
+    assert exc_info.value.code == code and f"字段 {field}" in str(exc_info.value)
+    assert code in error_text(api.BusinessError(53, diagnostic=exc_info.value.code).info)
 
 
-def test_quota_downgrade_warning_keeps_error_code(monkeypatch):
-    output = MagicMock()
-    monkeypatch.setattr(auth_utils, "info", output)
-    session, _ = http_session("<html>缺少额度区域</html>")
-    cred = asyncio.run(auth_utils.check_status(session, MagicMock(), "user", {}))
-    assert not cred.quota_known
-    assert any("PROFILE_USER_TOTAL_MISSING" in str(call) for call in output.call_args_list)
+def test_quota_downgrade_warning_keeps_error_code():
+    async def run():
+        client, _ = protocol('<div id="div_user_nor">缺少额度区域</div>')
+        accounts, _ = store(login=credential())
+        site = KmoeGateway(client, request_slots=asyncio.Semaphore(1))
+        result = await accounts.authenticate(api.AuthRequest(), site)
+        assert not result.view.quota_known
+        assert api.Notice.PROFILE_USER_TOTAL_MISSING in result.warnings
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("rows", [[], [VOLUME_ROW]])
 def test_valid_volume_data_including_empty_list(rows):
-    session, _ = http_session(BOOK_PAGE, {"voldata": rows})
-    book, volumes = asyncio.run(lister_utils.extract_book_info_and_volumes(session, "/c/1.htm"))
-    assert book.id == "1"
-    assert len(volumes) == len(rows)
+    client, _ = protocol(BOOK_PAGE, {"voldata": rows})
+    details = asyncio.run(client.book_details(BOOK.url))
+    assert details.book.id == "1" and len(details.volumes) == len(rows)
 
 
 def test_missing_volume_pages_does_not_abort_download():
     row = list(VOLUME_ROW)
     row[6] = None
-    session, _ = http_session(BOOK_PAGE, {"voldata": [row]})
-    _, volumes = asyncio.run(lister_utils.extract_book_info_and_volumes(session, "/c/1.htm"))
-    assert volumes[0].pages == 0
-    assert volumes[0].id == VOLUME_ROW[0]
+    client, _ = protocol(BOOK_PAGE, {"voldata": [row]})
+    details = asyncio.run(client.book_details(BOOK.url))
+    assert details.volumes[0].pages == 0 and details.volumes[0].id == VOLUME_ROW[0]
 
 
 def test_follow_list_keeps_books_with_missing_metadata_and_skips_bad_rows():
@@ -286,115 +310,93 @@ def test_follow_list_keeps_books_with_missing_metadata_and_skips_bad_rows():
         '<tr style="height:36px;"><td>1</td><td>坏链接</td></tr>'
         '<tr style="height:36px;"><td>2</td><td><a href="/c/1.htm">测试</a></td><td>作者</td><td>状态</td></tr>'
     )
-    lister = FollowedCataloger()
-    lister._session, _ = http_session(html)
-    books = asyncio.run(lister._list_followed_books({}))
-    assert len(books) == 1
-    assert books[0].author == "作者"
-    assert books[0].last_update == ""
+    client, _ = protocol(html)
+    (book,) = asyncio.run(client.followed(cookies={}))
+    assert book.author == "作者" and book.last_update == ""
 
 
 def test_unrecognized_follow_page_is_not_empty_list():
-    lister = FollowedCataloger()
-    lister._session, _ = http_session("<html>错误页面</html>")
-    with pytest.raises(HtmlResolveError):
-        asyncio.run(lister._list_followed_books({}))
+    client, _ = protocol("<html>错误页面</html>")
+    with pytest.raises(ResponseParseError):
+        asyncio.run(client.followed(cookies={}))
 
 
 @pytest.mark.parametrize("multipart", [False, True])
 def test_callback_failure_preserves_completed_file_without_retry(monkeypatch, tmp_path, multipart):
-    session, response = http_session()
-    response.headers = {"content-length": "4"}
+    url = SITE + "/book"
+    target = tmp_path / "book.epub"
+    site = MockSite({url: mock_response(b"book")})
+    callback = Mock(side_effect=RuntimeError("回调失败"))
+    probe = AsyncMock(side_effect=_transfer.RangeNotSupportedError())
+    monkeypatch.setattr(_transfer, "_probe", probe)
 
-    async def chunks(_):
-        yield b"book"
+    async def run():
+        request = FileRequest(site, asyncio.Semaphore(1), DownloadSource(url))
+        return await _transfer.download_file(request, str(target), multipart=multipart, callback=callback)
 
-    response.content.iter_chunked = chunks
-    callback = MagicMock(side_effect=RuntimeError("回调失败"))
-    progress = Progress(disable=True)
-    if multipart:
-        monkeypatch.setattr(download_utils, "_fetch_content_length", AsyncMock(side_effect=RangeNotSupportedError("不支持分片")))
-        download = download_utils.download_file_multipart
-    else:
-        download = download_utils.download_file
-    asyncio.run(download(session, MagicMock(), progress, "https://example.com/book", str(tmp_path), "book.epub", callback=callback))
-    assert (tmp_path / "book.epub").read_bytes() == b"book"
-    assert session.get.call_count == 1
+    assert asyncio.run(run()) == (api.Notice.CALLBACK_FAILED,)
+    assert target.read_bytes() == b"book" and len(site.requests) == 1 and probe.await_count == int(multipart)
     callback.assert_called_once()
 
 
-def test_profile_network_failure_still_reaches_main_download(monkeypatch):
-    import kmdr.main as main_module
-    from kmdr.core.bases import AUTHENTICATOR, DOWNLOADER, LISTERS, PICKERS, SESSION_MANAGER
+def test_profile_network_failure_still_reaches_main_download(monkeypatch, tmp_path):
+    from kmdr.frontend.terminal.arguments import argument_parser
+    from kmdr.frontend.terminal.commands import run
 
-    cred_config = MagicMock()
-    cred_config.cookie = {"token": "test"}
-    cred_config.config.username = "user"
-    cred_config.config.cred_pool = []
-    authenticator = CookieAuthenticator(command="download")
-    authenticator._configurer = cred_config
-    authenticator._session = MagicMock()
-    monkeypatch.setattr(auth_utils, "check_status", AsyncMock(side_effect=aiohttp.ClientConnectionError("断线")))
-    session_manager = SimpleNamespace(session=AsyncMock(return_value=MagicMock()))
-    lister = SimpleNamespace(list=AsyncMock(return_value=(BOOK, [VOLUME])))
-    downloader = SimpleNamespace(download=AsyncMock())
-    for registry, result in [
-        (AUTHENTICATOR, authenticator),
-        (SESSION_MANAGER, session_manager),
-        (LISTERS, lister),
-        (DOWNLOADER, downloader),
-        (PICKERS, SimpleNamespace(pick=lambda volumes: volumes)),
-    ]:
-        monkeypatch.setattr(registry, "get", lambda args, result=result: result)
-    asyncio.run(main_module.main(Namespace(command="download")))
-    args = downloader.download.await_args.args
-    assert args[0].cookies == {"token": "test"}
-    assert not args[0].quota_known
-    assert args[1:] == (BOOK, [VOLUME])
+    site = install_site(monkeypatch, tmp_path, credential())
+    site.account.side_effect = CommunicationError("断线")
+    site.book_details = AsyncMock(return_value=DETAILS)
+    attempts = []
+
+    async def transfer(self, task, context):
+        accounts = await self._context.accounts()
+        attempts.append((accounts.snapshot(context.account), task.book, task.volume))
+        return api.VolumeResult(task.volume, api.VolumeState.COMPLETED, task.task_id)
+
+    monkeypatch.setattr(api.ReferViaDownloader, "_download_volume", transfer)
+    args = argument_parser().parse_args(["--mode", "log", "download", "-l", BOOK.url, "-v", "all", "-d", str(tmp_path)])
+    assert asyncio.run(run(args, console=Console(file=StringIO()))) == 0
+    ((cred, book, volume),) = attempts
+    assert cred.cookies == credential().cookies and not cred.quota_known
+    assert book is BOOK and volume is VOLUME
 
 
-def test_parse_error_keeps_numeric_toolcall_status(monkeypatch):
-    from kmdr.core import console
+def test_parse_error_keeps_numeric_terminal_status():
+    async def run():
+        client, _ = protocol(BOOK_PAGE.replace(' value="1"', ""))
+        site = KmoeGateway(client, request_slots=asyncio.Semaphore(1))
+        with pytest.raises(api.BusinessError) as failed:
+            await site.book_details_for(BOOK.url)
+        assert failed.value.code == 53
+        text = error_text(failed.value.info)
+        assert "53" in text and "BOOK_ID_VALUE_INVALID" in text
 
-    output = StringIO()
-    monkeypatch.setattr(console, "_console", Console(file=output))
-    monkeypatch.setattr(console, "_current_mode", console.OutputMode.TOOLCALL)
-    monkeypatch.setattr(console, "_emit_payload", None)
-    error = HtmlResolveError("书籍 ID 为空", code="BOOK_ID_VALUE_INVALID")
-    console.emit(error)
-    console._flush_emit()
-    result = json.loads(output.getvalue())
-    assert result["code"] == 53
-    assert "BOOK_ID_VALUE_INVALID" in result["msg"]
+    asyncio.run(run())
 
 
-@pytest.mark.parametrize("toolcall", [False, True])
-def test_explain_download_supports_unknown_quota(monkeypatch, tmp_path, toolcall):
-    from kmdr.module.downloader import base
-    from kmdr.module.downloader.DirectDownloader import DirectDownloader
+def test_explain_download_supports_unknown_quota(monkeypatch, tmp_path):
+    install_site(monkeypatch, tmp_path, credential(total=0, used=0, known=False))
+    transfer = AsyncMock(side_effect=AssertionError("预览不应下载"))
+    monkeypatch.setattr(api.DirectDownloader, "_download_volume", transfer)
 
-    with patch("asyncio.Semaphore", return_value=MagicMock()):
-        downloader = DirectDownloader(explain=True, dest=str(tmp_path))
-    output = StringIO()
-    downloader._console = Console(file=output)
-    emit = MagicMock()
-    monkeypatch.setattr(base, "in_toolcall_mode", lambda: toolcall)
-    monkeypatch.setattr(base, "emit", emit)
-    monkeypatch.setattr(downloader, "_download", AsyncMock())
-    asyncio.run(downloader.download(credential(total=0, known=False), BOOK, [VOLUME]))
-    downloader._download.assert_not_awaited()
-    if toolcall:
-        assert emit.call_args.kwargs["avai_quota_mb"] is None
-        assert emit.call_args.kwargs["estimate_quota_usage_mb"] == VOLUME.size
-    else:
-        assert "未知" in output.getvalue()
+    async def run():
+        async with api.KmdrEngine() as engine:
+            auth = await engine.get(api.CachedAuthenticator).authenticate(api.AuthRequest())
+            plan = await engine.get(api.DirectDownloader).plan(auth.account, DETAILS, api.VolumeSelection(), api.DownloadOptions(dest=str(tmp_path)))
+            assert plan.view.check.available_mb is None and plan.view.estimate_mb == VOLUME.size
+            assert "可用额度：未知" in preview_text(plan.view)
+
+    asyncio.run(run())
+    transfer.assert_not_awaited()
 
 
-def test_pool_status_refresh_updates_unknown_quota_flag(monkeypatch):
-    existing = credential()
-    refreshed = credential(total=0, known=False)
-    lister = PoolLister()
-    monkeypatch.setattr(auth_utils, "check_status", AsyncMock(return_value=refreshed))
-    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-    asyncio.run(lister._check_and_update_single(MagicMock(), existing, MagicMock()))
-    assert not existing.quota_known
+def test_pool_status_refresh_updates_unknown_quota_flag(monkeypatch, tmp_path):
+    client = install_site(monkeypatch, tmp_path, credential())
+    client.account.side_effect = [profile("user", total=None)]
+
+    async def run():
+        async with api.KmdrEngine() as engine:
+            refreshed = await engine.get(api.DefaultAccountManager).refresh(api.AccountListRequest())
+            assert not refreshed.accounts[0].quota_known and not refreshed.quota_known
+
+    asyncio.run(run())

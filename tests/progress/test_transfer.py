@@ -12,15 +12,22 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from rich.progress import Progress
 
 from examples.progress_stream import main
-from kmdr.engine._progress import BatchProgress
+from kmdr.engine._scheduling.progress import BatchProgress
+from kmdr.engine._transfer import files as transfer
+from kmdr.engine._transfer.request import FileRequest
 from kmdr.engine.views import BatchState, VolumeResult, VolumeState
+from kmdr.kmoe.client import DownloadSource
 from kmdr.kmoe.models import VolInfo, VolumeType
-from kmdr.module.downloader import download_utils as transfer
 
 URL = "https://invalid.test/SENTINEL"
+
+
+async def _download(site, directory, *, url=URL, slots=1, headers=None, **kwargs):
+    source = DownloadSource(url, headers=headers or {})
+    request = FileRequest(site, asyncio.Semaphore(slots), source)
+    return await transfer.download_file(request, str(directory / "v"), **kwargs)
 
 
 class Response:
@@ -52,18 +59,16 @@ def test_example():
 
 
 @pytest.mark.parametrize("multipart", [False, True])
-def test_legacy_without_report(tmp_path, monkeypatch, multipart):
-    monkeypatch.setattr(transfer, "_HEAD_SEMAPHORE", None)
+def test_legacy_without_report(tmp_path, multipart):
     site, callback = Mock(), Mock()
     probe = [Response(headers={"Content-Range": "bytes 0-0/4"})] if multipart else []
     site.get.side_effect = [*probe, Response(b"cd", headers={"Content-Length": "2", "Content-Range": "bytes 2-3/4"})]
     suffix = ".mp.001.downloading" if multipart else ".downloading"
     (tmp_path / ("v" + suffix)).write_bytes(b"ab")
-    download = transfer.download_file_multipart if multipart else transfer.download_file
 
     async def exercise():
-        await download(site, asyncio.Semaphore(1), Progress(disable=True), URL, str(tmp_path), "v", callback=callback)
-        await download(site, asyncio.Semaphore(1), Progress(disable=True), URL, str(tmp_path), "v", callback=callback)
+        assert await _download(site, tmp_path, multipart=multipart, callback=callback) == ()
+        assert await _download(site, tmp_path, multipart=multipart, callback=callback) is None
 
     asyncio.run(exercise())
     assert (tmp_path / "v").read_bytes() == b"abcd"
@@ -84,9 +89,7 @@ def test_stream(tmp_path, monkeypatch, resume):
     callback = Mock()
 
     async def exercise():
-        await transfer.download_file(
-            site, asyncio.Semaphore(1), None, URL, str(tmp_path), "v", resumable=resume, callback=callback, report=lambda *args: reports.append(args)
-        )
+        await _download(site, tmp_path, resumable=resume, callback=callback, report=lambda *args: reports.append(args))
 
     asyncio.run(exercise())
     assert (tmp_path / "v").read_bytes() == b"abcd"
@@ -107,9 +110,8 @@ def test_stream(tmp_path, monkeypatch, resume):
 def test_parts(tmp_path, monkeypatch, fallback):
     monkeypatch.setattr(transfer.asyncio, "sleep", AsyncMock())
     monkeypatch.setattr(transfer, "determine_chunk_size", lambda **kwargs: 4)
-    monkeypatch.setattr(transfer, "_HEAD_SEMAPHORE", None)
     (tmp_path / "v.mp.001.downloading").write_bytes(b"a")
-    callback, status = Mock(), Mock()
+    callback = Mock()
     reports = []
 
     async def exercise():
@@ -148,12 +150,7 @@ def test_parts(tmp_path, monkeypatch, fallback):
             publish(*args)
             assert batch.snapshot().summary.completed == 0
 
-        await asyncio.wait_for(
-            transfer.download_file_multipart(
-                site, asyncio.Semaphore(2), None, URL, str(tmp_path), "v", callback=callback, progress_callback=status, report=report
-            ),
-            5,
-        )
+        assert await asyncio.wait_for(_download(site, tmp_path, slots=2, multipart=True, callback=callback, report=report), 5) == ()
         assert (tmp_path / "v").read_bytes() == b"abcdefgh"
         assert batch.get_task("task").result is None
         batch.settle(VolumeResult(volume, VolumeState.COMPLETED, "task"))
@@ -168,7 +165,7 @@ def test_parts(tmp_path, monkeypatch, fallback):
     assert reports[-1] == ("publishing", 8, 8)
     assert not list(tmp_path.glob("*.downloading"))
     callback.assert_called_once_with()
-    assert sum(call.kwargs["status"] == "completed" for call in status.call_args_list) == 1
+    assert reports.count(("publishing", 8, 8)) == 1
 
 
 @pytest.mark.parametrize("status,total", [(206, 4), (206, None), (200, 4), (200, None)])
@@ -179,9 +176,7 @@ def test_range(tmp_path, status, total):
     site.get.return_value = Response(b"cd" if status == 206 else b"abcd", headers=headers, status=status)
 
     async def run():
-        await transfer.download_file(
-            site, asyncio.Semaphore(1), None, URL, str(tmp_path), "v", callback=callback, report=lambda *r: reports.append(r)
-        )
+        await _download(site, tmp_path, callback=callback, report=lambda *r: reports.append(r))
 
     asyncio.run(run())
     assert site.get.call_args.kwargs["headers"]["Range"] == "bytes=2-"
@@ -213,9 +208,7 @@ def test_invalid_range(tmp_path, cr, length, body):
     site.get.return_value = Response(body, headers=headers)
 
     async def run():
-        await transfer.download_file(
-            site, asyncio.Semaphore(1), None, URL, str(tmp_path), "v", retry_times=0, callback=callback, report=lambda *r: reports.append(r)
-        )
+        await _download(site, tmp_path, retry_times=0, callback=callback, report=lambda *r: reports.append(r))
 
     with pytest.raises(transfer.ClientPayloadError):
         asyncio.run(run())
@@ -241,7 +234,7 @@ def test_status_boundary(tmp_path, status, mode):
     site.get.return_value = response
 
     async def run():
-        await transfer.download_file(site, asyncio.Semaphore(1), None, URL, str(tmp_path), "v", retry_times=0, headers=request, callback=callback)
+        await _download(site, tmp_path, retry_times=0, headers=request, callback=callback)
 
     if mode == "plain" and status is None:
         asyncio.run(run())
@@ -257,9 +250,8 @@ def test_status_boundary(tmp_path, status, mode):
 
 @pytest.mark.parametrize("body", [b"book", b"a" * 150], ids=["short", "long"])
 @pytest.mark.parametrize("mode", ["full", "ignored", "reject", "retry", "probe", "part"])
-def test_gzip_loopback(tmp_path, monkeypatch, body, mode):
+def test_gzip_loopback(tmp_path, body, mode):
     """真实 aiohttp 回环，编码线长不等于写入长度。"""
-    monkeypatch.setattr(transfer, "_HEAD_SEMAPHORE", None)
     wire = gzip.compress(body)
     assert len(wire) == 24
     requests, reports, callback = [], [], Mock()
@@ -286,14 +278,12 @@ def test_gzip_loopback(tmp_path, monkeypatch, body, mode):
         app = web.Application()
         app.router.add_get("/book", handler)
         async with TestServer(app, host="127.0.0.1") as server, aiohttp.ClientSession(headers={"Accept-Encoding": "deflate"}) as session:
-            download = transfer.download_file_multipart if mode in ("part", "probe") else transfer.download_file
-            await download(
+            await _download(
                 session,
-                asyncio.Semaphore(2),
-                None,
-                str(server.make_url("/book")),
-                str(tmp_path),
-                "v",
+                tmp_path,
+                slots=2,
+                url=str(server.make_url("/book")),
+                multipart=mode in ("part", "probe"),
                 retry_times=int(mode == "retry"),
                 headers=headers,
                 callback=callback,
@@ -342,7 +332,7 @@ def test_cleanup_priority(tmp_path, monkeypatch, caplog, fault, cancel):
     if fault in ("close", "both"):
         checkpoint.write_bytes(b"ab")
     requests, reports, failures = [], [], []
-    callback, status = Mock(), Mock()
+    callback = Mock()
     original_open, original_remove = aiofiles.threadpool.sync_open, os.remove
     release_io = threading.Event()
 
@@ -403,17 +393,13 @@ def test_cleanup_priority(tmp_path, monkeypatch, caplog, fault, cancel):
 
                 async def download():
                     try:
-                        await transfer.download_file(
+                        await _download(
                             session,
-                            asyncio.Semaphore(1),
-                            None,
-                            str(server.make_url("/book")),
-                            str(tmp_path),
-                            "v",
+                            tmp_path,
+                            url=str(server.make_url("/book")),
                             retry_times=int(cancel),
                             callback=callback,
                             report=report,
-                            progress_callback=status,
                         )
                     except asyncio.CancelledError as exc:
                         # 3.9 跨 Task 等待时可能丢失消息，在下载返回边界检查首次取消。
@@ -451,7 +437,7 @@ def test_cleanup_priority(tmp_path, monkeypatch, caplog, fault, cancel):
     if fault == "close":
         assert list(tmp_path.iterdir()) == [checkpoint]
     assert all(r[0] not in ("retrying", "publishing") for r in reports)
-    assert not any(c.kwargs["status"] == "completed" for c in status.call_args_list)
+    assert all(phase != "completed" for phase, _, _ in reports)
     callback.assert_not_called()
     if cancel:
         assert "SENTINEL" not in caplog.text
@@ -496,13 +482,10 @@ def test_checkpoint_integrity(tmp_path, mode):
         async with TestServer(app, host="127.0.0.1") as server, aiohttp.ClientSession() as session:
 
             async def download(retries):
-                await transfer.download_file(
+                await _download(
                     session,
-                    asyncio.Semaphore(1),
-                    None,
-                    str(server.make_url("/book")),
-                    str(tmp_path),
-                    "v",
+                    tmp_path,
+                    url=str(server.make_url("/book")),
                     retry_times=retries,
                     callback=callback,
                     report=report,
@@ -559,9 +542,7 @@ def test_gzip_integrity(tmp_path, wire, expected):
         app = web.Application()
         app.router.add_get("/book", handler)
         async with TestServer(app, host="127.0.0.1") as server, aiohttp.ClientSession() as session:
-            await transfer.download_file(
-                session, asyncio.Semaphore(1), None, str(server.make_url("/book")), str(tmp_path), "v", retry_times=0, callback=callback
-            )
+            await _download(session, tmp_path, url=str(server.make_url("/book")), retry_times=0, callback=callback)
 
     if expected is None:
         with pytest.raises(aiohttp.ClientPayloadError):
@@ -582,7 +563,7 @@ def test_unverified_encoding(tmp_path, encoding):
     site.get.return_value = Response(b"raw", status=200, headers={"Content-Encoding": encoding})
 
     async def run():
-        await transfer.download_file(site, asyncio.Semaphore(1), None, URL, str(tmp_path), "v", retry_times=0, callback=callback)
+        await _download(site, tmp_path, retry_times=0, callback=callback)
 
     with pytest.raises(aiohttp.ClientPayloadError):
         asyncio.run(run())
@@ -596,7 +577,7 @@ def test_identity_length(tmp_path, body):
     site.get.return_value = Response(body, status=200, headers={"Content-Length": "4", "Content-Encoding": "identity"})
 
     async def run():
-        await transfer.download_file(site, asyncio.Semaphore(1), None, URL, str(tmp_path), "v", retry_times=0, callback=callback)
+        await _download(site, tmp_path, retry_times=0, callback=callback)
 
     with pytest.raises(aiohttp.ClientPayloadError):
         asyncio.run(run())
@@ -618,9 +599,7 @@ def test_retry_unknown(tmp_path, monkeypatch, partial):
         site.get.side_effect = [Response(OSError(URL), status=200, headers={"Content-Length": "4"}), Response(b"abcd", status=200)]
 
     async def run():
-        await transfer.download_file(
-            site, asyncio.Semaphore(1), None, URL, str(tmp_path), "v", callback=callback, report=lambda *r: reports.append(r)
-        )
+        await _download(site, tmp_path, callback=callback, report=lambda *r: reports.append(r))
 
     asyncio.run(run())
     assert [c.kwargs["headers"].get("Range") for c in site.get.call_args_list] == ["bytes=2-", "bytes=3-" if partial else None]
@@ -635,7 +614,6 @@ def test_retry_unknown(tmp_path, monkeypatch, partial):
 @pytest.mark.parametrize("operation", ["open", "write", "close"])
 def test_io_barrier(tmp_path, monkeypatch, cancel, operation):
     monkeypatch.setattr(transfer, "determine_chunk_size", lambda **kwargs: 4)
-    monkeypatch.setattr(transfer, "_HEAD_SEMAPHORE", None)
     original = aiofiles.threadpool.sync_open
     release, handles, reports = threading.Event(), [], []
     site, callback = Mock(), Mock()
@@ -690,9 +668,7 @@ def test_io_barrier(tmp_path, monkeypatch, cancel, operation):
                 fallback.set()
                 assert release.is_set() and handles[0].closed
 
-        task = asyncio.create_task(
-            transfer.download_file_multipart(site, asyncio.Semaphore(2), None, URL, str(tmp_path), "v", callback=callback, report=report)
-        )
+        task = asyncio.create_task(_download(site, tmp_path, slots=2, multipart=True, callback=callback, report=report))
         try:
             await asyncio.wait_for(stopping.wait(), 3)
             if cancel:

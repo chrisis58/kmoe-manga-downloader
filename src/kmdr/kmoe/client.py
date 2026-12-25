@@ -101,14 +101,18 @@ class KmoeClient:
     代理、连接池、超时和 User-Agent 由会话所有者管理。
     """
 
-    def __init__(self, session: ClientSession, base_url: str):
+    def __init__(self, session: ClientSession, base_url: str, *, before_credentials: Optional[Callable[[str], None]] = None):
+        """可选同步检查在每次发送登录表单或显式凭证前接收实际来源，抛错即停止。"""
         self._session = session
         self._base = _origin(base_url)
+        self._before_credentials = before_credentials
         if URL(base_url).raw_path != "/" or "?" in base_url or "#" in base_url:
             raise ValueError("基础地址只应包含站点来源")
 
     @asynccontextmanager
-    async def _response(self, method: str, url: URL, *, login_redirect: bool = False, **kwargs):
+    async def _response(self, method: str, url: URL, *, login_redirect: bool = False, guest: bool = False, **kwargs):
+        if self._before_credentials and not guest and (kwargs.get("cookies") or kwargs.get("data")):
+            self._before_credentials(str(url.origin()))
         # 不自动携带本次认证信息去往重定向地址，也不让会话的默认状态检查抢先处理。
         try:
             async with self._session.request(method, url, allow_redirects=False, raise_for_status=False, **kwargs) as response:
@@ -188,7 +192,7 @@ class KmoeClient:
             effective_cookies = _cookies(response) if sent is None else sent
 
         async with self._response(
-            "GET", self._base.with_path("/data_book.php").with_query(h=identifier), cookies=effective_cookies, login_redirect=True
+            "GET", self._base.with_path("/data_book.php").with_query(h=identifier), cookies=effective_cookies, login_redirect=True, guest=sent is None
         ) as response:
             data = await _json(response, "VOLUME_JSON_INVALID", "卷响应不是有效 JSON。")
             return BookDetails(book, parse_volumes(data))

@@ -8,8 +8,8 @@ ExecutionContext 和进度写入端均属于内部实现，不由前端获取或
 from importlib import import_module as _import_module
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 
-from ._context import Component, component
-from ._engine import KmdrEngine
+from ._runtime.context import Component, component
+from ._runtime.engine import KmdrEngine
 from .contracts import AccountManager, Authenticator, AuthProvider, Cataloger, Configurer, Downloader, Lister, shared_auth
 from .errors import (
     AccountBusyError,
@@ -65,12 +65,18 @@ from .views import (
 )
 
 if _TYPE_CHECKING:
-    from ._management import DefaultAccountManager, DefaultConfigurer
-    from ._queries import CachedAuthenticator, DefaultAuthenticator, DefaultCataloger, DefaultLister
+    from ._accounts.manager import DefaultAccountManager
+    from ._config.manager import DefaultConfigurer
+    from ._downloads.failover import FailoverDownloader
+    from ._downloads.strategies import DirectDownloader, FailoverDirectDownloader, FailoverReferViaDownloader, ReferViaDownloader
+    from ._site.queries import CachedAuthenticator, DefaultAuthenticator, DefaultCataloger, DefaultLister
 
 _IMPLEMENTATIONS = {
-    **dict.fromkeys(("DefaultAccountManager", "DefaultConfigurer"), "._management"),
-    **dict.fromkeys(("DefaultAuthenticator", "CachedAuthenticator", "DefaultCataloger", "DefaultLister"), "._queries"),
+    "DefaultAccountManager": "._accounts.manager",
+    "DefaultConfigurer": "._config.manager",
+    "FailoverDownloader": "._downloads.failover",
+    **dict.fromkeys(("DirectDownloader", "FailoverDirectDownloader", "FailoverReferViaDownloader", "ReferViaDownloader"), "._downloads.strategies"),
+    **dict.fromkeys(("DefaultAuthenticator", "CachedAuthenticator", "DefaultCataloger", "DefaultLister"), "._site.queries"),
 }
 
 
@@ -123,11 +129,15 @@ __all__ = (
     "DefaultCataloger",
     "DefaultConfigurer",
     "DefaultLister",
+    "DirectDownloader",
     "Downloader",
     "DownloadOptions",
     "DownloadPlan",
     "DownloadPlanView",
     "ErrorInfo",
+    "FailoverDirectDownloader",
+    "FailoverDownloader",
+    "FailoverReferViaDownloader",
     "InvalidPlanError",
     "KmdrEngine",
     "Lister",
@@ -138,6 +148,7 @@ __all__ = (
     "QuotaCheck",
     "QuotaView",
     "RecordUnavailableError",
+    "ReferViaDownloader",
     "SetBaseUrlRequest",
     "SetOptionsRequest",
     "SkipReason",

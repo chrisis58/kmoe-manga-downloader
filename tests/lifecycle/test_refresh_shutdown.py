@@ -6,7 +6,10 @@ import pytest
 from aiohttp import ClientSession
 
 from kmdr import engine as api
-from kmdr.engine import _accounts, _config, _gateway, _pool
+from kmdr.engine._accounts import pool as _pool
+from kmdr.engine._accounts import store as _accounts
+from kmdr.engine._config import store as _config
+from kmdr.engine._site import gateway as _gateway
 
 pytestmark = pytest.mark.usefixtures("isolated_target")
 SITE = "https://fixture.invalid"

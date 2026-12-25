@@ -12,10 +12,11 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from kmdr import engine as api
-from kmdr.engine import _config, _gateway
-from kmdr.engine._context import EngineContext
-from kmdr.engine._gateway import KmoeGateway
-from kmdr.engine._pool import CredentialPool
+from kmdr.engine._accounts.pool import CredentialPool
+from kmdr.engine._config import store as _config
+from kmdr.engine._runtime.context import EngineContext
+from kmdr.engine._site import gateway as _gateway
+from kmdr.engine._site.gateway import KmoeGateway
 from kmdr.kmoe._account import AccountProfile, RemoteAllowance
 from kmdr.kmoe.errors import CommunicationError, KmoeError, SiteRejected
 from tests.offline_support import SITE

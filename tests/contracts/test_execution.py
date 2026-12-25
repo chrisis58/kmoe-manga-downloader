@@ -6,7 +6,7 @@ import pytest
 from examples.offline_components import Downloads
 from examples.shared_models import sample_details
 from kmdr import engine as api
-from kmdr.engine._execution import ExecutionContext, VolumeTask
+from kmdr.engine._scheduling.execution import ExecutionContext, VolumeTask
 
 
 @pytest.mark.parametrize("outcome", ["success", "skipped", "failure", "cancelled"])

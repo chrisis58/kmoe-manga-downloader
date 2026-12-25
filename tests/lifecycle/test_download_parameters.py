@@ -7,8 +7,8 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from kmdr import engine as api
-from kmdr.engine import _management
-from kmdr.engine._config import ConfigStore
+from kmdr.engine._accounts import pool as _pool
+from kmdr.engine._config.store import ConfigStore
 
 pytestmark = pytest.mark.usefixtures("isolated_target")
 
@@ -67,6 +67,7 @@ def _store(path, **options):
 
 def _no_scheduler(context, tasks):
     assert set(context._ready) <= {"config"} and not context._pending
+    assert not context.plans and context._downloads is None
     assert context._request_slots is None and asyncio.all_tasks() == tasks
 
 
@@ -203,6 +204,25 @@ def test_repair_after_rejection_freezes_only_first_valid_limit(isolated_target, 
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("key,old,integer", [("retry", False, 0), ("retry", 0.0, 0), ("num_workers", True, 1), ("num_workers", 1.0, 1)])
+def test_equal_number_with_wrong_json_type_is_repaired_on_disk(isolated_target, key, old, integer):
+    _store(isolated_target, **{key: old})
+
+    async def exercise():
+        async with api.KmdrEngine() as engine:
+            config = engine.get(api.DefaultConfigurer)
+            request = api.SetOptionsRequest(((key, str(integer)),))
+            assert (await config.set_options(request)).changed
+            assert not (await config.set_options(request)).changed
+        value = json.loads(isolated_target.read_bytes())["option"][key]
+        assert type(value) is int and value == integer
+        async with api.KmdrEngine() as restarted:
+            params = await restarted._context.download_parameters(api.DownloadOptions())
+            assert getattr(params, key) == integer
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("override,expected", [(None, 3), (1, 1)])
 def test_concurrent_first_resolution_shares_load_and_reads_worker_limit_once(isolated_target, monkeypatch, override, expected):
     _store(isolated_target, num_workers=3, retry=2)
@@ -281,7 +301,7 @@ def test_list_refresh_has_its_own_limit_before_and_after_download_resolution(iso
     async def offline(*args):
         return object()
 
-    monkeypatch.setattr(_management, "select_gateway", offline)
+    monkeypatch.setattr(_pool, "select_gateway", offline)
 
     async def check(engine, limit):
         reached, release = asyncio.Event(), asyncio.Event()

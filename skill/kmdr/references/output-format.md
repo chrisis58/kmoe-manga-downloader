@@ -1,58 +1,48 @@
-# JSON 输出格式
+# 2.0 结果判读与进程内调用
 
-kmdr 在 toolcall 模式下输出 NDJSON（每行一个 JSON 对象）。
+CLI 只有供人阅读的交互和日志展示，没有稳定的机器输出格式。不要依赖颜色、换行、进度频率或固定文案。用户拒绝继续、只做预览或选中零卷都可能正常退出；不能只看退出状态就宣布文件已下载。
 
-## 输出类型
+## Python 公开契约
 
-| 类型 | 含义 | 出现场景 |
-|------|------|----------|
-| `result` | 最终结果 | 所有命令退出时 |
-| `progress` | 进度更新 | 仅 download 命令执行过程中实时输出 |
+应用从 `kmdr.engine` 导入类型，用 `async with KmdrEngine() as engine` 持有作用域，通过同步的 `engine.get(具体类)` 取得组件。相同引擎按具体类复用实例；不获取内部会话、凭证、配额对象或调度器。
 
-## result 格式
+| 业务 | 具体类示例 | 主要操作与结果 |
+| --- | --- | --- |
+| 配置 | `DefaultConfigurer` | `read()` 返回 `ConfigView`；代理展示值不能作为实际连接参数回填。修改须走对应业务操作。 |
+| 账号 | `DefaultAccountManager` | `status(StatusRequest())` 自行在线验证一次。`list` 和 `refresh` 返回 `AccountListResult`，含活跃账号合计、逐账号警告及列表警告。 |
+| 认证 | `DefaultAuthenticator` | `authenticate(AuthRequest(...))` 返回 `AuthResult`。用 `account` 引用本次身份，区分在线、缓存和仅本次下载可用的降级验证。 |
+| 目录 | `DefaultCataloger` | `catalog(CatalogRequest(...), auth)` 返回 `CatalogPage`。合法空页不是查询失败。 |
+| 详情 | `DefaultLister` | `list(ListRequest(...), auth)` 返回 `BookDetails`。同一次操作可用 `shared_auth` 共享认证，结束后不再调用该提供者。 |
+| 下载 | `ReferViaDownloader`、`DirectDownloader` 或对应的 `FailoverReferViaDownloader`、`FailoverDirectDownloader` | `plan` 复用已有详情和明确的 `VolumeSelection`，绑定策略与选项；`submit` 接收本引擎签发的原计划，不接受预览视图。 |
 
-```json
-{"type": "result", "code": 0, "msg": "success", "data": {...}}
+## 示例：在已持有的引擎中查询和预览
+
+以下仅定义函数，不创建引擎或发起请求。由调用方在取得用户授权后传入当前引擎、经过核对的书页链接、明确的卷 ID 集合和保存目录。该操作可能联网、更新登录或余额，但不会提交下载。
+
+```python
+from kmdr import engine as api
+
+
+async def preview(engine, url, volume_ids, dest):
+    login = engine.get(api.DefaultAuthenticator)
+    lister = engine.get(api.DefaultLister)
+    async with api.shared_auth(login, api.AuthRequest(for_download=True)) as auth:
+        details = await lister.list(api.ListRequest(url), auth)
+        result = await auth()
+    downloader = engine.get(api.ReferViaDownloader)
+    choice = api.VolumeSelection(ids=frozenset(volume_ids))
+    plan = await downloader.plan(result.account, details, choice, api.DownloadOptions(dest=dest))
+    warnings = result.warnings + result.view.warnings + details.warnings + plan.view.warnings
+    return plan, warnings
 ```
 
-- `code`: 0 = 成功，非 0 = 错误（查阅 [error-codes.md](./error-codes.md)）
-- `data`: 成功时包含返回数据，失败时为 `null`
+向用户说明 `plan.view.pending`、`skipped`、`estimate_mb` 和 `check`。估算仅针对缺失卷，下载前检查针对全部选中卷；`available_mb is None` 是未知而非零。警告与成功可同时出现，保存失败不代表本次业务失败。若用户决定结束，不提交即可。
 
-## progress 格式
+## 确认后的批次
 
-```json
-{"type": "progress", "status": "downloading", "percentage": 45.2, "volume": "第1卷", "size_mb": 50.0}
-```
+1. 仅经确认后，才在同一作用域执行 `receipt = await downloader.submit(plan)`。若 `receipt.batch_id is None`，这是空选择，直接读取零汇总。全跳过的非空批次也有标识。
+2. 标识表示已接收，不表示已完成。用 `get_batch`、`get_task` 查询，或 `async for snapshot in downloader.watch(batch_id)` 观察只读快照。终止观察或取消单次等待不等于取消下载；主动停止需 `await downloader.cancel_batch(batch_id)` 并等待收尾。
+3. 用 `final = await downloader.wait(batch_id)` 取得终态，读取 `state`、`summary`、`volumes` 和 `first_failure`。卷最终失败会取消同批未结束卷，其他批次不受影响。回调失败只产生警告。活动重复项的跳过不证明原任务已成功。
+4. 业务调用失败抛 `BusinessError`，取消单独传播；已接收批次的失败是正常返回的失败终态。标识只在本引擎保留期内有效，历史淘汰或关闭后不能用于恢复任务。
 
-- `status`: `downloading` | `completed` | `failed` | `skipped`
-- 每 10MB 输出一次，进度流以 `status: "completed"` 或 `"failed"` 结束
-
-## 关键数据结构
-
-### download --background 返回
-
-```json
-{"type": "result", "code": 0, "data": {"task_id": "20260415_143000", "pid": 12345}}
-```
-
-- `task_id` 格式 `YYYYMMDD_HHMMSS`，是查询进度的唯一凭证
-
-### progress <task_id> 返回
-
-统一返回 `result` 类型，通过 `data.is_finished` 区分：
-
-- **进行中**：`"is_finished": false`，查看 `data.volumes` 获取各卷进度
-- **已完成**：`"is_finished": true`，查看 `data.book`, `data.total`, `data.completed`, `data.failed`, `data.skipped`，以及 `data.volumes` 各卷最终状态
-- **不存在**：`code: 45`（查阅 error-codes.md）
-
-### --explain 返回
-
-`data` 关键字段：`estimate_quota_usage_mb`, `avai_quota_mb`, `to_download[]`（含 `name` 和 `size`）, `skipped[]`
-
-### BookInfo（搜索/详情）
-
-```json
-{"id": "...", "name": "漫画名称", "url": "https://kxo.moe/c/abc123.htm", "author": "...", "status": "连载中", "tags": ["日語", "完結"], ...}
-```
-
-- `tags`：字符串数组。语言标签（`日語`/`英文`，无则为中文翻译版）；状态标签（`完結`/`停更`）。用于区分同名条目的语言版本。
+参见[错误处理](error-codes.md)和[终端前台示例](../assets/examples/foreground.md)。
