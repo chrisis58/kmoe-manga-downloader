@@ -1,6 +1,6 @@
 # kmdr 行为基线
 
-这 13 份规格记录用户和调用方在使用 kmdr 时可以依赖的行为。初始基线来自提交 `99faf1a`，范围包括已交付的命令行、后台下载和工具调用协议。独立的 companion 客户端、构建发布脚本和未交付的设计不在范围内。
+这 14 份规格记录用户和调用方在使用 kmdr 时可以依赖的行为，覆盖前台命令行、共享业务引擎、进程内下载任务和独立的 Kmoe 协议库。旧后台进程、跨进程进度查询和 `toolcall` 的 NDJSON 输出已移除，迁移方式见[2.0 迁移说明](../docs/migration-2.0.md)。独立的 companion 客户端、构建发布脚本和未交付的设计不在范围内。
 
 ## 业务需求与约束
 
@@ -12,12 +12,13 @@
 | 哪些卷会入选？预览估算和下载前检查分别计算哪些卷？ | [选卷与过滤](specs/volume-selection/spec.md) · [下载计划与执行](specs/download/spec.md) |
 | 多账号如何分配额度？哪些失败允许换号？ | [凭证池](specs/credential-pool/spec.md) · [下载故障切换](specs/download-failover/spec.md) |
 | 何时跳过、续传或重新下载？哪些卷会触发回调？ | [文件传输与回调](specs/file-transfer/spec.md) |
-| 提交成功、等待结束和下载完成分别意味着什么？ | [后台下载与进度查询](specs/background-download/spec.md) |
+| 批次如何入队、去重和取消？一卷最终失败会影响哪些任务？ | [下载批次与卷任务](specs/download-tasks/spec.md) |
 
-## 前端契约
+## 命令行与 Python 调用契约
 
 - [命令行](specs/cli/spec.md)定义输入的作用范围、交互条件、操作选择和结果展示。
-- [工具调用输出](specs/toolcall/spec.md)定义现有 `toolcall` 模式下如何读取 NDJSON 进度、判定结果和保护敏感信息。
+- [共享业务引擎](specs/engine/spec.md)定义终端和独立 Python 调用方共用的业务操作、资源生命周期、配置独占和身份隔离规则。
+- [Kmoe 协议调用](specs/kmoe-client/spec.md)定义如何使用调用方自己的会话访问站点，以及如何在不启动引擎时复用书卷模型。
 
 ## 维护原则
 
