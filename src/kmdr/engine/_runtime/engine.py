@@ -2,11 +2,14 @@
 
 import asyncio
 from types import TracebackType
-from typing import Optional, TypeVar
+from typing import TYPE_CHECKING, Optional, TypeVar
 
 from ..errors import BusinessError, ConfigInUseError
 from . import exclusive as _exclusive
 from .context import Component, EngineContext
+
+if TYPE_CHECKING:
+    from ..access import AccessPolicy
 
 _T = TypeVar("_T", bound=Component)
 
@@ -37,10 +40,13 @@ class KmdrEngine:
         num_workers: Optional[int] = None,
         queue_size: Optional[int] = None,
         history_limit: Optional[int] = None,
+        access_policy: Optional["AccessPolicy"] = None,
     ):
         # 只记录显式输入，等取得独占权后再校验。零和 False 都不是缺省。
         limits = {"num_workers": num_workers, "queue_size": queue_size, "history_limit": history_limit}
         self._overrides = {key: value for key, value in limits.items() if value is not None}
+        if access_policy is not None:
+            self._overrides["access_policy"] = access_policy
         self._loop = None
         self._opening = None
         self._closing = None

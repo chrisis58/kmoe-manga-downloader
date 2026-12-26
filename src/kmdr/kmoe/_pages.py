@@ -3,12 +3,14 @@
 import math
 import re
 from dataclasses import dataclass
+from datetime import date
 from html import unescape
 from typing import Optional
 
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, NavigableString, Tag
+from bs4.exceptions import ParserRejectedMarkup
 
-from ._scripts import calls, literal, script_blocks
+from ._scripts import calls, description_markup, literal, script_blocks
 from ._urls import http_origin, split_url
 from .errors import ResponseParseError, SiteRejected
 from .models import BookInfo, IncompleteRows, VolInfo, VolumeType
@@ -26,6 +28,19 @@ _DETAIL_TAGS = {
     "logo_rtl": "點左翻頁",
 }
 _VOLUME_TYPES = {"單行本": VolumeType.VOLUME, "番外篇": VolumeType.EXTRA, "話": VolumeType.SERIALIZED}
+_HIDDEN = re.compile(r"(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", re.I)
+_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_ACCESS_PROMPT = re.compile(
+    r"(?:[請请]先?|需要?|尚未|未|必[須须])?(?:登[入錄录陸陆]|[註注][冊册])"
+    r"(?:[後后]?[,，]?(?:才可|才能|即可|方可|才|可|以|再)?(?:查看|[閱阅][讀读]|[顯显]示|[瀏浏][覽览]|看)"
+    r"(?:完整|本[書书])?(?:[簡简]介|介[紹绍]|[內内]容|全文|詳情|详情)?)?"
+    r"|[請请].{0,24}(?:[訪访][問问]|前往|[瀏浏][覽览]|查看(?:完整)?[簡简]介|[開开][啟启]JavaScript).{0,40}"
+    r"|(?:[無无沒没]有?[權权]限|[點点][擊击].{0,6}(?:查看|展開|展开)).{0,24}"
+)
+_LABEL = re.compile(
+    r"(作\s*者|(?:[連连]\s*[載载]\s*)?[狀状]\s*[態态]|地\s*[區区]|[語语]\s*言|更\s*新(?:\s*[時时]\s*[間间])?"
+    r"|[維维]\s*[護护](?:\s*者)?|[掃扫]\s*[圖图](?:\s*者)?|出\s*版(?:\s*社)?|年\s*份|[類类]\s*型|分\s*[類类]|[標标]\s*[籤签]|[進进]\s*度)\s*[:：]"
+)
 
 
 @dataclass(frozen=True)
@@ -130,6 +145,106 @@ def parse_followed(html: str) -> tuple[BookInfo, ...]:
     return IncompleteRows(books) if skipped else tuple(books)
 
 
+def _hidden(tag: Tag) -> bool:
+    return (
+        tag.name in {"script", "style", "template", "noscript", "iframe", "object", "svg"}
+        or tag.has_attr("hidden")
+        or tag.get("aria-hidden", "").lower() == "true"
+        or any(name in {"hidden", "hide", "d-none"} for name in tag.get("class", ()))
+        or bool(_HIDDEN.search(tag.get("style", "")))
+    )
+
+
+def _visible_text(root: Tag, *, metadata: bool = False) -> str:
+    """读取正文，不改动随后解析卷标识所用的文档。资料区用空字符保留相邻作者链接的边界。"""
+    parts = []
+
+    def visit(tag: Tag, depth: int):
+        if depth > 64 or _hidden(tag) or (metadata and "text_bglight_big" in tag.get("class", ())):
+            return
+        if tag.name in {"br", "p", "div", "li", "tr", "hr"}:
+            separator = "\n"
+        elif metadata and tag.name == "a":
+            separator = "\0"
+        else:
+            separator = ""
+        parts.append(separator)
+        for child in tag.children:
+            if isinstance(child, Tag):
+                visit(child, depth + 1)
+            elif type(child) is NavigableString:
+                text = _CONTROLS.sub("", child)
+                parts.append(re.sub(r"\s+", " ", text) if metadata else text)
+        parts.append(separator)
+
+    if not any(_hidden(parent) for parent in root.parents):
+        visit(root, 0)
+    return "".join(parts)
+
+
+def _metadata(page: BeautifulSoup) -> dict[str, str]:
+    fields = {}
+    authors = []
+    for cell in page.select("td.author"):
+        for line in _visible_text(cell, metadata=True).splitlines():
+            parts = _LABEL.split(line)
+            for label, raw in zip(parts[1::2], parts[2::2]):
+                label = "".join(label.split())
+                value = raw.strip(" \0|｜,，、;；")
+                if not value or value in {"-", "--", "...", "…"}:
+                    continue
+                if label == "作者":
+                    authors.extend(name.strip() for name in re.split(r"[\0,，、;；/]+", value) if name.strip())
+                elif label.startswith("更新") and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+                    try:
+                        fields.setdefault("last_update", date.fromisoformat(value).isoformat())
+                    except ValueError:
+                        pass  # 不用出版年份或无法辨认的日期代替更新时间。
+                elif label.startswith("地"):
+                    fields.setdefault("region", value.replace("\0", ""))
+                elif label.startswith(("語", "语")):
+                    fields.setdefault("language", value.replace("\0", ""))
+                elif label.endswith(("態", "态")):
+                    fields.setdefault("status", value.replace("\0", ""))
+    if authors:
+        fields["author"] = "、".join(authors)
+    return fields
+
+
+def _description_text(root: Tag) -> str:
+    lines = (" ".join(line.split()) for line in _visible_text(root).splitlines())
+    text = "\n".join(line for line in lines if line)
+    compact = "".join(text.split()).strip("。.!！…")
+    if not compact or re.fullmatch(r"(?:正在)?(?:載入|载入|加載|加载)中?|(?:暫無|暂无|尚無|尚无)(?:簡介|简介|介紹|介绍)?", compact):
+        return ""
+    if _ACCESS_PROMPT.fullmatch(compact):
+        return ""
+    return text
+
+
+def _description(page: BeautifulSoup) -> str:
+    containers = page.select("#div_desc_content")
+    if len(containers) > 1:
+        return ""
+    if containers:
+        text = _description_text(containers[0])
+        if text:
+            return text
+    markup = description_markup(
+        script.string or ""
+        for script in page.find_all("script", src=False)
+        if script.get("type", "").lower() in {"", "text/javascript", "application/javascript"}
+        and not any(_hidden(parent) for parent in script.parents)
+    )
+    # html.parser 会把未闭合的注释或标签尾部交还为普通文本，不能将其当成简介。
+    if not markup or markup.rfind("<!--") > markup.rfind("-->") or re.search(r"<[!/?a-zA-Z][^<>]*$", markup):
+        return ""
+    try:
+        return _description_text(BeautifulSoup(f"<div>{markup}", "html.parser"))
+    except (ParserRejectedMarkup, AssertionError, ValueError):
+        return ""  # 损坏的可选片段不能影响列卷。
+
+
 def parse_book(page: BeautifulSoup, url: str, known: Optional[BookInfo]) -> BookInfo:
     title = page.select_one("font.text_bglight_big")
     name = title.get_text() if title is not None else ""
@@ -148,7 +263,15 @@ def parse_book(page: BeautifulSoup, url: str, known: Optional[BookInfo]) -> Book
         for img in page.select(".author > img")
         if img.get("id") in _DETAIL_TAGS and not re.search(r"display\s*:\s*none\b", img.get("style", ""), re.I)
     )
-    return BookInfo(identifier, name, url, known.author if known else "", known.status if known else "", known.last_update if known else "", tags)
+    fields = {"author": "", "status": "", "last_update": "", **_metadata(page)}
+    if known is not None:
+        for key in ("author", "status", "last_update", "region", "language", "description"):
+            value = getattr(known, key)
+            if type(value) is str and value.strip():
+                fields[key] = value
+    if "description" not in fields:
+        fields["description"] = _description(page)
+    return BookInfo(identifier, name, url, tags=tags, **fields)
 
 
 def book_hash(page: BeautifulSoup) -> str:

@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from .._scheduling.tasks import DownloadTaskManager
     from .._site.connection import Connection
     from .._site.gateway import KmoeGateway
+    from .._transfer.root import RestrictedRoot
+    from ..access import AccessPolicy, AccessSummary
     from ..views import DownloadPlan
 
 _Resource = TypeVar("_Resource")
@@ -90,7 +92,16 @@ class EngineContext:
         num_workers: Optional[int] = None,
         queue_size: Optional[int] = None,
         history_limit: Optional[int] = None,
+        access_policy: Optional["AccessPolicy"] = None,
     ):
+        from ..access import AccessPolicy
+
+        if access_policy is not None and type(access_policy) is not AccessPolicy:
+            raise BusinessError(41)
+        self.access_policy = access_policy
+        self._access_lock = asyncio.Lock()
+        self._root = None
+        self._summary = None
         for key, value in (("num_workers", num_workers), ("queue_size", queue_size), ("history_limit", history_limit)):
             if value is not None:
                 _checked_number(key, value)
@@ -155,6 +166,61 @@ class EngineContext:
 
         return await self._resource("config", open_config)
 
+    async def initialize_access(self) -> "AccessSummary":
+        from ..access import AccessSummary, _open_root
+
+        async with self._access_lock:
+            self._check_running()
+            policy = self.access_policy
+            if policy is None:
+                raise BusinessError(11)
+            if self._summary is None:
+                config = await self.config()
+                stored = config.download_directory() if policy.dest is None else None
+                # 就绪前验证生效的数值、代理和格式；不读取回调内容，不创建消费者。
+                options = DownloadOptions(dest=policy.dest or stored or policy.start_dir, callback="")
+                parameters = await self.download_parameters(options)
+                config.effective_download(options, retry=parameters.retry)
+                # 可写性探针会创建并删除临时文件。调用方取消后仍由作用域持有线程任务，
+                # 下次初始化共用在途检查，退出必须等到清理完成才放开配置独占。
+                probe = self._pending.get("root")
+                if probe is None:
+                    probe = asyncio.create_task(asyncio.to_thread(_open_root, policy, stored))
+                    self._pending["root"] = probe
+                    probe.add_done_callback(lambda done: self._finished("root", done))
+                root, source = await asyncio.shield(probe)
+                self._check_running()
+                self._summary = AccessSummary(root.path, source)
+                self._root = root
+            return self._summary
+
+    def restricted_root(self) -> Optional["RestrictedRoot"]:
+        self._check_running()
+        if self.access_policy is not None and self._root is None:
+            raise BusinessError(11)
+        return self._root
+
+    def validate_book_url(self, book_url: str, config: "ConfigStore") -> str:
+        from .._site.mirrors import _configured_origin, book_origin, is_trusted
+        from .._site.urls import is_public_book_link
+
+        self.restricted_root()
+        if not is_public_book_link(book_url):
+            raise BusinessError(41)
+        source = book_origin(book_url, _configured_origin(config.base_url))
+        if source and not is_trusted(source, config.confirmed_mirror_origin):
+            raise BusinessError(41)
+        return book_url
+
+    def check_site(self, origin: str) -> None:
+        self.restricted_root()
+        self._check_origin(origin)
+
+    def check_file_origin(self, origin: str) -> None:
+        self.restricted_root()
+        if self.access_policy is not None and origin not in self.access_policy.file_origins:
+            self._check_origin(origin, file_request=True)
+
     async def download_parameters(self, options: DownloadOptions) -> DownloadParameters:
         """只解析下载数值，不创建批次或调度资源。重试次数按本次请求确定。"""
         self._check_running()
@@ -198,6 +264,10 @@ class EngineContext:
         return await self._resource("pool", open_pool)
 
     async def _connection(self, base_url: str, connection: ConnectionOptions) -> "Connection":
+        checks = {}
+        if self.access_policy is not None:
+            self.check_site(base_url)
+            checks["before_request"] = self.check_site
         # 已解析的直连计划与普通直连操作应取得同一网关，不能因计划的内部标记拆分等价刷新。
         effective = ConnectionOptions(proxy=connection.proxy, fake_ua=connection.fake_ua)
 
@@ -207,11 +277,11 @@ class EngineContext:
             if self._request_slots is None:
                 # 站点调用共用名额，不在这里加载下载配置或确定下载并发上限。
                 self._request_slots = asyncio.Semaphore(8)
-            return await Connection.open(base_url, effective, self._request_slots, before_credentials=self._check_origin)
+            return await Connection.open(base_url, effective, self._request_slots, before_credentials=self._check_origin, **checks)
 
         return await self._resource((base_url, effective), open_connection)
 
-    def _check_origin(self, origin: str) -> None:
+    def _check_origin(self, origin: str, *, file_request: bool = False) -> None:
         """探测、等待名额、退避甚至详情的两跳之间都可能切换镜像。不可使用旧授权。"""
         from .._site.mirrors import is_trusted
 
@@ -219,7 +289,7 @@ class EngineContext:
         config = self._ready.get("config")
         if not is_trusted(origin, config.confirmed_mirror_origin if config is not None else None):
             # 本地撤销不是远端登录失效，不能据此将仍有效的 Cookie 标成失效。
-            raise BusinessError(51)
+            raise BusinessError(51, diagnostic="FILE_ORIGIN_DENIED" if file_request else None)
 
     async def gateway(self, base_url: str, connection: ConnectionOptions) -> "KmoeGateway":
         return (await self._connection(base_url, connection)).gateway
@@ -279,9 +349,9 @@ class EngineContext:
 
     async def _close_resources(self) -> None:
         self._components.clear()
-        # 配置读写可能已在线程中进行。仅取消调用方不能代表实际 I/O 完成。
+        # 配置读写和根目录探针可能已在线程中进行。仅取消调用方不能代表实际 I/O 完成。
         for key, task in self._pending.items():
-            if key != "config" and not task.done():
+            if key not in ("config", "root") and not task.done():
                 task.cancel()
         try:
             # 先发出初始化取消，再让两边并行收尾；刷新仍可能使用已就绪的网关。

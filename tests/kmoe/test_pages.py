@@ -85,6 +85,28 @@ def test_missing_page_count_is_distinct_from_real_zero(value):
     assert type(clean) is tuple and clean == volumes
 
 
+def test_search_encodes_spaces_like_site_pagination_over_http():
+    async def run():
+        paths = []
+
+        async def search(request):
+            paths.append(request.raw_path)
+            return web.Response(text=f"<script>{PAGER}</script>")
+
+        app = web.Application()
+        app.router.add_get("/l/{tail:.*}", search)
+        async with local_site(app) as site, ClientSession(cookie_jar=DummyCookieJar()) as session:
+            client = KmoeClient(session, site)
+            await client.search("Love Live! 番外201-400")
+            await client.search("A+B C", 3)
+        assert paths == [
+            "/l/Love+Live%21+%E7%95%AA%E5%A4%96201-400,all,all,sortpoint,all,all,none/1.htm",
+            "/l/A%2BB+C,all,all,sortpoint,all,all,none/3.htm",
+        ]
+
+    asyncio.run(run())
+
+
 def test_search_follow_details_and_volume_order_over_http():
     async def run():
         seen = []

@@ -3,7 +3,7 @@
 import asyncio
 import random
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Optional
 
 from aiohttp import ClientSession, DummyCookieJar
 
@@ -32,7 +32,13 @@ class Connection:
 
     @classmethod
     async def open(
-        cls, base_url: str, options: ConnectionOptions, request_slots: asyncio.Semaphore, *, before_credentials: Callable[[str], None]
+        cls,
+        base_url: str,
+        options: ConnectionOptions,
+        request_slots: asyncio.Semaphore,
+        *,
+        before_credentials: Callable[[str], None],
+        before_request: Optional[Callable[[str], None]] = None,
     ) -> "Connection":
         agent = random.choice(_BROWSER_AGENTS) if options.fake_ua else _USER_AGENT
         # 使用已解析的代理，禁用环境凭证及自动 Cookie，匿名和认证请求均显式带本次身份。
@@ -44,7 +50,8 @@ class Connection:
             raise BusinessError(41, diagnostic="proxy")
         try:
             try:
-                client = KmoeClient(session, base_url, before_credentials=before_credentials)
+                checks = {"before_request": before_request} if before_request is not None else {}
+                client = KmoeClient(session, base_url, before_credentials=before_credentials, **checks)
             except ValueError:
                 client = None
             if client is None:

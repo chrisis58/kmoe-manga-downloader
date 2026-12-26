@@ -124,6 +124,22 @@ def test_expired_deadline_is_reported_without_retry():
         pair._remaining(time.monotonic() - 1)
 
 
+def test_session_temp_only_allows_one_ordinary_level(tmp_path, monkeypatch):
+    base = tmp_path.resolve()
+    child = base / "session-123"
+    child.mkdir()
+    assert pair._session_temp(base, child) == child
+    for path in (child / "extra", base.parent / "other", child / "..", "relative", base / "session-123."):
+        assert pair._session_temp(base, path) == base
+    file = base / "file"
+    file.touch()
+    with pytest.raises(pair.PairError):
+        pair._session_temp(base, file)
+    monkeypatch.setattr(Path, "resolve", lambda *args, **kwargs: base.parent / "escaped")
+    with pytest.raises(pair.PairError):
+        pair._session_temp(base, child)
+
+
 def test_worker_rejects_unrelated_root_before_reading_pipe(tmp_path, monkeypatch):
     known = tmp_path / "temp"
     elsewhere = tmp_path / "elsewhere" / (pair.TEMP_PREFIX + "12345678") / "a"

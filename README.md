@@ -2,9 +2,9 @@
 
 [![PyPI Downloads](https://static.pepy.tech/badge/kmoe-manga-downloader)](https://pepy.tech/projects/kmoe-manga-downloader) [![PyPI version](https://img.shields.io/pypi/v/kmoe-manga-downloader.svg)](https://pypi.org/project/kmoe-manga-downloader/) [![Unit Tests](https://github.com/chrisis58/kmdr/actions/workflows/unit-test.yml/badge.svg)](https://github.com/chrisis58/kmdr/actions/workflows/unit-test.yml) [![Validate Mirrors](https://github.com/chrisis58/kmoe-manga-downloader/actions/workflows/validate-mirrors.yml/badge.svg)](https://github.com/chrisis58/kmoe-manga-downloader/actions/workflows/validate-mirrors.yml) [![Interpretor](https://img.shields.io/badge/python-3.9+-blue)](https://www.python.org/) [![License](https://img.shields.io/badge/License-MIT-green)](https://github.com/chrisis58/kmdr/blob/main/LICENSE) [![GitHub stars](https://img.shields.io/github/stars/chrisis58/kmdr?style=social)](https://github.com/chrisis58/kmdr)
 
-`kmdr` 可通过前台命令或 Python 异步接口查询 [Kmoe](https://kxx.moe/) 并下载指定卷。本文描述 2.0 开发版，已发布版本请查阅对应标签的文档。
+`kmdr` 可通过前台命令、Python 异步接口或[可选的个人 MCP 服务](docs/mcp.md)查询 [Kmoe](https://kxx.moe/) 并下载指定卷。本文描述 2.0 开发版，已发布版本请查阅对应标签的文档。
 
-> **从 1.x 升级前**：用原版本收尾后台任务，停止所有旧进程，再打开同一份配置。2.0 不再提供后台任务、日志查询、`toolcall` 或 NDJSON；目前没有等价的进程间自动化入口。见[迁移和回退指南](docs/migration-2.0.md)。下方动图为旧版界面参考。
+> **从 1.x 升级前**：用原版本收尾后台任务，停止所有旧进程，备份私有配置和下载目录。2.0 不再提供旧后台、日志查询、`toolcall` 或 NDJSON。跨进程调用可改用 MCP，但不能沿用旧脚本或任务 ID。见[迁移和回退指南](docs/migration-2.0.md)。下方动图为旧版界面参考。
 
 <table style="min-width: 600px;">
   <tbody>
@@ -33,6 +33,7 @@
 - **账号与配置**：保存登录状态和下载设置，按需刷新凭证池中的额度与状态。
 - **下载**：可预览、并发下载、按来源能力续传。已存在的目标会跳过。
 - **Python 调用**：在一个引擎内查询、规划、交错提交多批，分别观察、等待或取消。见[无终端预览](examples/engine_preview.py)和[批次调用](docs/migration-2.0.md#进程内调用)。
+- **MCP 服务**：可信客户端可以检索卷、预览、提交、重连查询和整批取消。文件保存在服务机器，所有客户端共享本机登录与下载资源。见[首次接入和命令参考](docs/mcp.md)。
 
 > [!IMPORTANT]
 > 受服务端限制，普通用户使用默认的方式一进行下载时暂时无法进行分片下载以及断点重试。
@@ -44,6 +45,15 @@ Python 3.9–3.14。要体验当前分支，在仓库根目录运行 `python -m 
 ```bash
 pip install kmoe-manga-downloader
 ```
+
+**可选 MCP 服务**需要 Python 3.11–3.14。普通命令、帮助及本机令牌管理不需要安装服务依赖。使用当前分支时，在仓库根目录运行：
+
+```bash
+python -m pip install ".[mcp]"
+kmdr mcp serve --help
+```
+
+安装已提供该功能的发行版时，改用 `python -m pip install "kmoe-manga-downloader[mcp]"`。Python 3.9 和 3.10 的安装器可能跳过服务依赖；要启动服务，请换用受支持的解释器后重新安装。
 
 ## 📋使用方法
 
@@ -107,7 +117,7 @@ kmdr status
 
 ### 4. 回调函数
 
-每个新发布的文件触发一次回调。已存在或重复的目标不触发；回调出错会报告警告，不会删除已完成的文件。
+前台下载每个新发布的文件触发一次回调。已存在或重复的目标不触发；回调出错会报告警告，不会删除已完成的文件。MCP 服务始终禁用回调，不修改本机保存的模板。
 
 ```bash
 kmdr download -d path/to/destination --book-url https://kxx.moe/c/50076.htm -v 1-3 \
@@ -259,6 +269,25 @@ kmdr config -b https://mox.moe
 ```
 
 **保存镜像是授信操作。** 除内置站点外，只有你明确设置并成功保存的当前镜像可接收应用凭证。核实协议、主机、端口再操作。旧配置中的自定义地址只表示偏好，书籍链接、跳转和探测成功都不授信。不要向陌生站点发送密码或 Cookie。
+
+### 8. 启动 MCP 服务与管理令牌
+
+在服务机器安装可选依赖，先按[首次接入指南](docs/mcp.md)核对私有配置和下载根目录。用 `kmdr login -u USERNAME` 保存站点登录，创建专用的 `books` 目录后启动：
+
+```bash
+kmdr mcp serve --dest ./books
+```
+
+保持服务前台运行。客户端使用 Streamable HTTP，默认地址 `http://127.0.0.1:8000/mcp`，每次请求都要用安全凭据存储中的令牌发送 `Authorization: Bearer …`。先验证工具发现，再[查询](docs/mcp-queries.md)和[预览](docs/mcp-downloads.md)，经用户确认再提交。保存回执，按标识[查询进度或取消整批](docs/mcp-progress.md)。跨机器访问须使用[可信 HTTPS 反向代理](docs/mcp-http.md)，不要对公网开放明文监听。
+
+首次启动且尚未设置令牌时，服务会生成随机令牌并保存到 `~/.kmdr`。只有保存成功且输入和输出均连接本机交互终端时，才会自动展示一次。重启复用原令牌；重定向不会输出明文。配置和备份含未加密的秘密，须限制访问权限。
+
+先按 `Ctrl+C` 并等服务完全退出，再按需选择本机管理命令。服务占用同一配置时，包括 `config -l` 在内的业务和管理命令都返回 14。
+
+- 首次没看到令牌或需要重新配对：`kmdr mcp token show`。仅在交互终端显示，尚未设置时不创建。
+- 需要撤销原令牌：`kmdr mcp token reset`。替换令牌，不显示新值。
+
+令牌不是站点密码，但持有者可以使用整个凭证池的额度、查询和取消批次。只交给可信客户端，不要写入命令行、URL、日志或工单。**怀疑泄露时立即停服**，执行 `reset`，确认成功后用 `show` 取回新值，更新可信客户端再重启。重置失败时不要假定旧值已失效。`kmdr config --clear all` 也会移除令牌，但同时会清空登录、凭证池和其他设置。
 
 ## ⚠️ 声明
 

@@ -17,7 +17,9 @@ def _expect(value, expected):
     if expected is BookInfo:
         if not is_public_book_link(value.url):
             raise BusinessError(53, diagnostic="BOOK_URL_INVALID")
-        _scalars(str, value.id, value.name, value.author, value.status, value.last_update, *value.tags)
+        _scalars(
+            str, value.id, value.name, value.author, value.status, value.last_update, value.region, value.language, value.description, *value.tags
+        )
     elif expected is VolInfo:
         _scalars(str, value.id, value.extra_info, value.name)
         _scalars(int, value.index, value.pages)

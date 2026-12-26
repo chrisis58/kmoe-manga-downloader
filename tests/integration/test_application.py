@@ -31,13 +31,17 @@ def config(tmp_path, monkeypatch):
 
 def test_terminal_dependency_boundary():
     root = Path(api.__file__).parent.parent
-    forbidden = {"socket", "http", "requests", "aiohttp", "urllib3", "httpx", "urllib.request", "kmdr.kmoe.client"}
+    forbidden = {"socket", "http", "requests", "aiohttp", "urllib3", "httpx", "httpx2", "urllib.request", "kmdr.kmoe.client"}
     for source in (root / "main.py", *(root / "frontend").rglob("*.py")):
+        listener = source == root / "frontend" / "mcp" / "http" / "server.py"
         for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            # 仅服务入口需自行绑定入站监听端口，不得使用套接字建立出站连接。
+            if listener and isinstance(node, ast.Attribute):
+                assert node.attr not in {"connect", "connect_ex", "create_connection", "open_connection", "sendto", "sendmsg"}, source
             if isinstance(node, ast.ImportFrom):
                 names = [node.module or "", *(f"{node.module}.{item.name}" for item in node.names)]
             elif isinstance(node, ast.Import):
-                names = [item.name for item in node.names]
+                names = [item.name for item in node.names if not (listener and item.name == "socket")]
             else:
                 continue
             assert not any(

@@ -25,7 +25,7 @@ class _Parser(ArgumentParser):
 
 
 def argument_parser() -> ArgumentParser:
-    parser = _Parser(prog="kmdr", description="Kmoe 漫画下载器")
+    parser = _Parser(prog="kmdr", description="Kmoe 漫画下载器", epilog="独立子命令：kmdr mcp --help（启动 MCP 服务或管理令牌，不接受终端选项）")
     parser.add_argument("-v", "--verbose", action="store_true", help="启用详细输出")
     parser.add_argument("--mode", choices=["interactive", "log"], default="interactive", help="交互模式或日志模式")
     parser.add_argument("--fast-auth", action="store_true", help="搜索或下载时复用当前账号的本地活跃凭证，跳过在线预检")

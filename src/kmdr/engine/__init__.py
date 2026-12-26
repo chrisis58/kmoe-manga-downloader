@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 
 from ._runtime.context import Component, component
 from ._runtime.engine import KmdrEngine
+from .access import AccessPolicy, AccessSummary, RestrictedAccess
 from .contracts import AccountManager, Authenticator, AuthProvider, Cataloger, Configurer, Downloader, Lister, shared_auth
 from .errors import (
     AccountBusyError,
@@ -67,6 +68,7 @@ from .views import (
 if _TYPE_CHECKING:
     from ._accounts.manager import DefaultAccountManager
     from ._config.manager import DefaultConfigurer
+    from ._config.service import ServiceCredentials, ServiceToken
     from ._downloads.failover import FailoverDownloader
     from ._downloads.strategies import DirectDownloader, FailoverDirectDownloader, FailoverReferViaDownloader, ReferViaDownloader
     from ._site.queries import CachedAuthenticator, DefaultAuthenticator, DefaultCataloger, DefaultLister
@@ -74,6 +76,8 @@ if _TYPE_CHECKING:
 _IMPLEMENTATIONS = {
     "DefaultAccountManager": "._accounts.manager",
     "DefaultConfigurer": "._config.manager",
+    "ServiceCredentials": "._config.service",
+    "ServiceToken": "._config.service",
     "FailoverDownloader": "._downloads.failover",
     **dict.fromkeys(("DirectDownloader", "FailoverDirectDownloader", "FailoverReferViaDownloader", "ReferViaDownloader"), "._downloads.strategies"),
     **dict.fromkeys(("DefaultAuthenticator", "CachedAuthenticator", "DefaultCataloger", "DefaultLister"), "._site.queries"),
@@ -94,6 +98,8 @@ def __dir__():
 
 
 __all__ = (
+    "AccessPolicy",
+    "AccessSummary",
     "AccountBusyError",
     "AccountListRequest",
     "AccountListResult",
@@ -149,6 +155,9 @@ __all__ = (
     "QuotaView",
     "RecordUnavailableError",
     "ReferViaDownloader",
+    "RestrictedAccess",
+    "ServiceCredentials",
+    "ServiceToken",
     "SetBaseUrlRequest",
     "SetOptionsRequest",
     "SkipReason",

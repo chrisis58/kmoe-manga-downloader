@@ -1,7 +1,6 @@
 """单卷执行模板：固定一次身份，取源后只根据来源约束传输，不分派策略名。"""
 
 import asyncio
-import os
 import subprocess
 from abc import abstractmethod
 from collections.abc import Callable
@@ -60,7 +59,8 @@ class SingleDownloader(PlannedDownloader):
 
     async def _download_volume(self, task: VolumeTask, context: ExecutionContext) -> VolumeResult:
         # 池模式可能在等待账号名额。预留后再检查路径和实际发送的代次。
-        if await asyncio.to_thread(os.path.exists, task.target_path):
+        root = self._context.restricted_root()
+        if await files.target_exists(task.target_path, root):
             return skipped(task)
         options = task.options
         accounts = await self._context.accounts()
@@ -83,6 +83,7 @@ class SingleDownloader(PlannedDownloader):
                 credential_origin=site.origin if prepared.use_site_identity else None,
                 confirm_usage=prepared.on_response,
                 validate=validate,
+                **({"before_request": self._context.check_file_origin} if root is not None else {}),
             )
             warnings = await files.download_file(
                 request,
@@ -93,6 +94,7 @@ class SingleDownloader(PlannedDownloader):
                 callback=partial(callback, task.book, task.volume) if callback else None,
                 report=context.report,
                 feedback=context.feedback,
+                root=root,
             )
             if warnings is None:
                 return skipped(task)

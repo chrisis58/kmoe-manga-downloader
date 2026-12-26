@@ -39,6 +39,7 @@ class FileRequest:
         credential_origin: Optional[str] = None,
         confirm_usage: Optional[Callable[[], None]] = None,
         validate: Optional[Callable[[], None]] = None,
+        before_request: Optional[Callable[[str], None]] = None,
     ):
         self._session = session
         self._slots = slots
@@ -49,6 +50,26 @@ class FileRequest:
         self._headers = {k: v for k, v in source.headers.items() if k.lower() in ("x-km-from", "range")}
         self._confirm = confirm_usage
         self._validate = validate
+        self._before_request = before_request
+
+    def _check(self, url: URL, authenticated: bool) -> None:
+        if self._before_request is not None:
+            self._before_request(str(url.origin()))
+        if authenticated and self._validate is not None:
+            self._validate()
+
+    def _guard_replay(self, authenticated: bool):
+        # aiohttp 对无响应的 GET 可以在同一次 get 内重发。每一跳、每个并发分片独立计次。
+        sent = False
+
+        async def guard(request, send):
+            nonlocal sent
+            if sent:
+                self._check(request.url, authenticated)
+            sent = True
+            return await send(request)
+
+        return guard
 
     @asynccontextmanager
     async def open(self, span: Optional[str] = None):
@@ -58,10 +79,13 @@ class FileRequest:
         url, cookies = self._url, self._cookies
         async with self._slots:
             for _ in range(10):
-                # 等候名额、其他分片、回退与退避期间，同一代凭证都可能已被撤销。
-                if cookies and self._validate is not None:
-                    self._validate()
-                async with self._session.get(url, headers=headers, cookies=cookies, allow_redirects=False, auto_decompress=False) as response:
+                # 等到取得名额再检查实际目标。匿名请求、跨源后续跳与重试均不复用上次授权。
+                authenticated = bool(cookies)
+                self._check(url, authenticated)
+                options = {"middlewares": (self._guard_replay(authenticated),)} if self._before_request is not None else {}
+                async with self._session.get(
+                    url, headers=headers, cookies=cookies, allow_redirects=False, auto_decompress=False, **options
+                ) as response:
                     response.raise_for_status()
                     status = getattr(response, "status", None)
                     if status in (301, 302, 303, 307, 308):

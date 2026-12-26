@@ -24,16 +24,23 @@ def pytest_configure(config):
 
 
 @pytest.fixture(scope="session", autouse=True)
-def wheel_distribution():
+def wheel_distribution(pytestconfig):
     """只查发行包元数据；待协议或无终端测试自行导入后再逐一验证实际模块。"""
     dist = distribution("kmoe-manga-downloader")
-    assert Path(dist.locate_file("")).resolve() == SITE_PACKAGES
-    recorded = {Path(dist.locate_file(item)).resolve() for item in dist.files or () if item.parts[0] == "kmdr"}
-    assert SITE_PACKAGES / "kmdr" / "__init__.py" in recorded, "安装记录缺少包文件，不能用 editable 安装代替 wheel"
+    packages = {"kmdr": dist}
+    if pytestconfig.getoption("--mcp"):
+        packages["mcp"] = distribution("mcp")
+    records = {}
+    for package, installed in packages.items():
+        assert Path(installed.locate_file("")).resolve() == SITE_PACKAGES
+        records[package] = {Path(installed.locate_file(item)).resolve() for item in installed.files or () if item.parts[0] == package}
+        assert SITE_PACKAGES / package / "__init__.py" in records[package], "安装记录缺少包文件，不能用 editable 安装代替 wheel"
     yield dist
-    modules = {name: module for name, module in sys.modules.copy().items() if name == "kmdr" or name.startswith("kmdr.")}
-    assert "kmdr" in modules
-    for name, module in modules.items():
+    assert packages.keys() <= sys.modules.keys()
+    for name, module in sys.modules.copy().items():
+        package = name.partition(".")[0]
+        if package not in records:
+            continue
         assert getattr(module, "__file__", None), name
         actual = Path(module.__file__).resolve()
-        assert actual.is_relative_to(SITE_PACKAGES / "kmdr") and actual in recorded, (name, actual)
+        assert actual.is_relative_to(SITE_PACKAGES / package) and actual in records[package], (name, actual)

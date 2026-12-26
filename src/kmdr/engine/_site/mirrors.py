@@ -58,29 +58,37 @@ def _configured_origin(value: str) -> str:
     return origin if parts.username is None and parts.path in ("", "/") and "?" not in value and "#" not in value else ""
 
 
+def book_origin(book_url: str, configured: str) -> str:
+    """书链校验与选站按相同规则补全协议；无来源的相对路径返回空字符串。"""
+    if book_url.startswith("//"):
+        book_url = f"{urlsplit(configured or _DEFAULT_MIRRORS[0]).scheme}:{book_url}"
+    return _mirror_origin(book_url)
+
+
 async def select_site(
     context: "EngineContext", connection: ConnectionOptions, *, book_url: Optional[str] = None, credentials_required: bool = False
 ) -> SelectedSite:
     """按书链来源、配置偏好、默认及备用选站；探测一律匿名。
 
-    仅显式确认的当前镜像和内置镜像可接收应用凭证；必须使用身份的操作仅探测这些来源。
+    仅显式确认的当前镜像和内置镜像可接收应用凭证；受限模式即使匿名也只探测这些来源。
     """
-    if book_url is not None and not is_public_book_link(book_url):
+    restricted = getattr(context, "access_policy", None) is not None
+    if restricted:
+        context.restricted_root()
+    elif book_url is not None and not is_public_book_link(book_url):
         raise BusinessError(53, diagnostic="BOOK_URL_INVALID")
     config = await context.config()
+    if restricted and book_url is not None:
+        context.validate_book_url(book_url, config)
     configured = _configured_origin(config.base_url)
     confirmed = config.confirmed_mirror_origin
     effective = config.effective_connection(connection)
     trusted = {*_DEFAULT_MIRRORS}
     if configured and confirmed == configured:
         trusted.add(configured)
-    site = book_url or ""
-    if site.startswith("//"):
-        site = f"{urlsplit(configured or _DEFAULT_MIRRORS[0]).scheme}:{site}"
-    source = _mirror_origin(site)
-    candidates = tuple(
-        dict.fromkeys(value for value in (source, configured, *_DEFAULT_MIRRORS) if value and (not credentials_required or value in trusted))
-    )
+    source = book_origin(book_url or "", configured)
+    trusted_only = restricted or credentials_required
+    candidates = tuple(dict.fromkeys(value for value in (source, configured, *_DEFAULT_MIRRORS) if value and (not trusted_only or value in trusted)))
     primary, *fallbacks = candidates
     probe = await context.gateway(primary, effective)
     try:
@@ -92,6 +100,8 @@ async def select_site(
         raise BusinessError(11)
     gateway = probe if chosen == primary else await context.gateway(chosen, effective)
     # 选站期间可能切换镜像。需要选站时和交付时都已授权，探测本身不能授予权限。
+    if restricted:
+        context.check_site(chosen)
     still_trusted = is_trusted(chosen, config.confirmed_mirror_origin)
     return SelectedSite(chosen, gateway, chosen in trusted and still_trusted)
 

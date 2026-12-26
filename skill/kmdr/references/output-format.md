@@ -1,6 +1,14 @@
-# 2.0 结果判读与进程内调用
+# 2.0 结果判读、MCP 与进程内调用
 
 CLI 只有供人阅读的交互和日志展示，没有稳定的机器输出格式。不要依赖颜色、换行、进度频率或固定文案。用户拒绝继续、只做预览或选中零卷都可能正常退出；不能只看退出状态就宣布文件已下载。
+
+## MCP 结构化结果
+
+对[个人服务](../assets/examples/mcp.md)使用 SDK，先区分 HTTP 拒绝、JSON-RPC 协议错误和实际工具结果。工具返回 `structuredContent`（Python SDK 为 `structured_content`），兼容文本是同一投影的 JSON，不必解析文本。
+
+- `isError=true`：`data=null`，检查 `error.code`、`reason`、`hint` 和 `diagnostic`。`warnings` 里可能还有同次操作的警告。
+- `isError=false`：`error=null`，仍须查看 `warnings` 中各项的 `code` 与 `message`。`submit_download` 返回的是接收快照，`get_progress` 成功也可能查到失败终态。以 `data.state`、`data.summary` 和 `data.result` 判断实际执行结果。
+- 服务不会向工具交付可复用计划。使用相同参数独立预览和提交，不要把下文的进程内对象作为工具参数。
 
 ## Python 公开契约
 

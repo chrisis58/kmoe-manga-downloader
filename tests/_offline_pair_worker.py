@@ -13,32 +13,34 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 NODE = REPO / "tests" / "lifecycle" / "check_pair.py"
+MCP_NODE = REPO / "tests" / "mcp" / "check_pair.py"
 
 
-def _fixed_node_source(value):
-    if not isinstance(value, (str, bytes, os.PathLike)) or Path(os.fsdecode(value)) != NODE:
+def _fixed_node_source(value, source=NODE):
+    if not isinstance(value, (str, bytes, os.PathLike)) or Path(os.fsdecode(value)) != source:
         return False
-    info = NODE.lstat()
+    info = source.lstat()
     return (
         stat.S_ISREG(info.st_mode)
         and info.st_nlink == 1
         and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        and NODE.resolve(strict=True) == NODE
+        and source.resolve(strict=True) == source
     )
 
 
-def _load_pair_node():
+def _load_pair_node(*, mcp=False):
     def application_loaded():
         return any(name == "kmdr" or name.startswith("kmdr.") for name in sys.modules)
 
     if application_loaded():
         raise RuntimeError("加载固定节点前不应已导入应用")
     # 只执行固定源文件，不加载包初始化文件或从仓库读取字节码缓存。
-    node = runpy.run_path(str(NODE), run_name="tests.lifecycle.check_pair")
+    source = MCP_NODE if mcp else NODE
+    node = runpy.run_path(str(source), run_name="tests.mcp.check_pair" if mcp else "tests.lifecycle.check_pair")
     run_role = node.get("run_role")
-    if Path(node["__file__"]).resolve(strict=True) != NODE or not inspect.iscoroutinefunction(run_role) or application_loaded():
+    if Path(node["__file__"]).resolve(strict=True) != source or not inspect.iscoroutinefunction(run_role) or application_loaded():
         raise RuntimeError("固定节点路径无效或加载节点时导入了应用")
-    if Path(run_role.__code__.co_filename).resolve(strict=True) != NODE:
+    if Path(run_role.__code__.co_filename).resolve(strict=True) != source:
         raise RuntimeError("固定角色函数不是由预期源文件定义")
     return run_role
 
@@ -72,7 +74,7 @@ def _blocked_path(value, writable, local_roots, read_roots):
     return allowed is None
 
 
-def _role_guard(private, shared, read_roots, error):
+def _role_guard(private, shared, read_roots, error, *, mcp=False):
     def check(value, writable):
         if _blocked_path(value, writable, (private, shared), read_roots):
             raise error("双角色验证拒绝越界文件访问")
@@ -81,7 +83,7 @@ def _role_guard(private, shared, read_roots, error):
         if event == "open":
             path, _, flags = args
             writable = bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
-            if not writable and _fixed_node_source(path):
+            if not writable and _fixed_node_source(path, MCP_NODE if mcp else NODE):
                 return
             check(path, writable)
         elif event in {"os.chdir", "os.listdir", "os.scandir"}:
@@ -113,7 +115,7 @@ def _startup(frame, local_temp, prefix, roles):
         raise RuntimeError("隔离根必须为当前用户私有目录")
 
     line = frame(sys.stdin.buffer)
-    if not re.fullmatch(r"[0-9]{1,10} (probe|engine|crash) [0-9a-f]{32}", line) or int(line.split()[0]) != os.getppid():
+    if not re.fullmatch(r"[0-9]{1,10} (probe|engine|crash|mcp) [0-9a-f]{32}", line) or int(line.split()[0]) != os.getppid():
         raise RuntimeError("固定角色启动票据无效")
     marker = private / ".launch"
     status = marker.lstat()
@@ -238,15 +240,24 @@ def main():
     import ssl
     from unittest.mock import patch
 
-    from tests.offline import _guard
+    from tests.offline import _guard, _guard_proactor
     from tests.offline_pair import REPLIES, ROLES, TEMP_PREFIX, _frame, _local_temp, _send
     from tests.offline_support import OutsideSandbox
 
     private, shared, marker, mode = _startup(_frame, _local_temp, TEMP_PREFIX, ROLES)
     _setup_paths(private)
+    if mode == "mcp":
+        from tests.offline_mcp_pair import REPLIES
+
+        if os.name == "nt":
+            # SDK 导入时需要 pywin32。不执行任何 .pth 文件，只加固定依赖目录。
+            sys.path.extend((str(dependencies / "win32"), str(dependencies / "win32" / "lib")))
+
+    # 离线引导已全部载入。只留下源码和依赖目录，避免 SDK 枚举发行信息时扫描仓库根。
+    sys.path.remove(str(REPO))
     roots = tuple(Path(path).resolve() for path in sys.path if path and Path(path).is_absolute() and Path(path) != REPO)
     _guard(private.parent)
-    sys.addaudithook(_role_guard(private, shared, roots, OutsideSandbox))
+    sys.addaudithook(_role_guard(private, shared, roots, OutsideSandbox, mcp=mode == "mcp"))
     marker.unlink()
     # 避免 Windows Python 3.9 的 platform.uname() 派生 ver。
     if sys.platform == "win32":
@@ -270,8 +281,8 @@ def main():
             raise RuntimeError("禁止非固定协议回复")
         _send(sys.stdout.buffer, token)
 
-    with patch.object(ssl.SSLContext, "load_default_certs", lambda *_args, **_kwargs: None):
-        run_role = _load_pair_node()
+    with _guard_proactor(), patch.object(ssl.SSLContext, "load_default_certs", lambda *_args, **_kwargs: None):
+        run_role = _load_pair_node(mcp=mode == "mcp")
         _send(sys.stdout.buffer, f"ready-{role}")
         if mode == "probe":
             asyncio.run(_probe_role(role, relative, local, receive, report, OutsideSandbox))
@@ -287,7 +298,7 @@ if __name__ == "__main__":
         tb = exc.__traceback__
         line = 0
         while tb is not None:
-            if tb.tb_frame.f_globals is globals():
+            if tb.tb_frame.f_globals is globals() or tb.tb_frame.f_code.co_filename == str(MCP_NODE):
                 line = tb.tb_lineno
             tb = tb.tb_next
         name = re.sub("[^A-Za-z]", "", type(exc).__name__)[:40]

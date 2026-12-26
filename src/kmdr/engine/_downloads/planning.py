@@ -4,6 +4,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator
 from dataclasses import astuple, dataclass, field, replace
+from typing import TYPE_CHECKING, Optional
 from weakref import ReferenceType, ref
 
 from kmdr.kmoe.models import VolInfo
@@ -24,6 +25,9 @@ from ..views import (
     SubmissionResult,
     VolumeTaskSnapshot,
 )
+
+if TYPE_CHECKING:
+    from .._transfer.root import RestrictedRoot
 
 _FULL_WIDTH = str.maketrans('\\/:*?"<>|', "＼／：＊？＂＜＞｜")
 
@@ -50,17 +54,46 @@ def _select(details: BookDetails, choice: VolumeSelection) -> tuple[VolInfo, ...
     return tuple(matches)[: choice.limit]
 
 
-def _targets(name: str, selected: tuple[VolInfo, ...], options: DownloadOptions):
+def _targets(name: str, selected: tuple[VolInfo, ...], options: DownloadOptions, root: Optional["RestrictedRoot"]):
     folder = readable_safe_filename(name)
     if not folder.rstrip(". ") or "\0" in folder or any("\0" in v.name for v in selected):
         raise BusinessError(41, diagnostic="dest")
     try:
-        directory = os.path.abspath(os.path.join(options.dest, folder))
+        directory = os.path.join(options.dest, folder)
+        if root is None:
+            directory = os.path.abspath(directory)
+        exists = os.path.exists if root is None else root.exists
         paths = tuple(os.path.join(directory, format_filename(name, v.name, options.format)) for v in selected)
-        return directory, paths, tuple(os.path.exists(path) for path in paths)
+        return directory, paths, tuple(exists(path) for path in paths)
     except (OSError, ValueError):
         pass
     raise BusinessError(41, diagnostic="dest")
+
+
+class _TargetScans:
+    """受限规划的在途检查由引擎收回，不在可能反复取消的请求内等待线程。"""
+
+    def __init__(self):
+        self._pending: set[asyncio.Future] = set()
+
+    @classmethod
+    async def open(cls) -> "_TargetScans":
+        return cls()
+
+    async def inspect(self, name: str, selected: tuple[VolInfo, ...], options: DownloadOptions, root: "RestrictedRoot"):
+        scan = asyncio.get_running_loop().run_in_executor(None, _targets, name, selected, options, root)
+        self._pending.add(scan)
+        scan.add_done_callback(self._finished)
+        return await asyncio.shield(scan)
+
+    def _finished(self, scan: asyncio.Future) -> None:
+        self._pending.discard(scan)
+        if not scan.cancelled():
+            scan.exception()  # 调用方可能已经断连。
+
+    async def aclose(self) -> None:
+        if self._pending:
+            await asyncio.gather(*self._pending, return_exceptions=True)
 
 
 @dataclass(frozen=True, repr=False)
@@ -93,6 +126,12 @@ class PlannedDownloader(Downloader):
 
     async def plan(self, account: AccountRef, details: BookDetails, selection: VolumeSelection, options: DownloadOptions) -> DownloadPlan:
         context = self._context
+        root = context.restricted_root()
+        if root is not None:
+            if options.dest is not None:
+                raise BusinessError(41, diagnostic="dest")
+            # 只用启动时固定的绝对目录，不能让配置合并或当前工作目录重选位置。
+            options = replace(options, dest=root.path)
         selected = _select(details, selection)
         reset_ratio = self.use_pool and (type(options.per_cred_ratio) not in (int, float) or not 0 < options.per_cred_ratio <= 1)
         if reset_ratio:
@@ -102,7 +141,11 @@ class PlannedDownloader(Downloader):
         config = await context.config()
         parameters = await context.download_parameters(options)
         effective = config.effective_download(options, retry=parameters.retry)
-        directory, targets, exists = await asyncio.to_thread(_targets, details.book.name, selected, effective)
+        if root is None:
+            directory, targets, exists = await asyncio.to_thread(_targets, details.book.name, selected, effective, root)
+        else:
+            scans = await context._resource(_TargetScans, _TargetScans.open)
+            directory, targets, exists = await scans.inspect(details.book.name, selected, effective, root)
         context._check_running()
         pending = tuple(v for v, present in zip(selected, exists) if not present)
         skipped = tuple(v for v, present in zip(selected, exists) if present)

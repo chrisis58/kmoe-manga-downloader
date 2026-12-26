@@ -1,13 +1,11 @@
 """账号池委托：只管理候选、预留、换号和收尾，不解释取源方式。"""
 
-import asyncio
-import os
 from abc import abstractmethod
 from dataclasses import replace
 
 from .._scheduling.execution import ExecutionContext, VolumeTask
 from .._site import mirrors
-from .._transfer.files import _file_io
+from .._transfer.files import _file_io, target_exists
 from ..errors import BusinessError
 from ..views import Notice, VolumeResult
 from .planning import PlannedDownloader
@@ -28,7 +26,7 @@ class FailoverDownloader(PlannedDownloader):
         return self.delegate.strategy
 
     async def _download_volume(self, task: VolumeTask, context: ExecutionContext) -> VolumeResult:
-        if await asyncio.to_thread(os.path.exists, task.target_path):
+        if await target_exists(task.target_path, self._context.restricted_root()):
             return skipped(task)
         accounts = await self._context.accounts()
         pool = await self._context.pool()

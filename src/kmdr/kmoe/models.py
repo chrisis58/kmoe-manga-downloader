@@ -36,6 +36,8 @@ class VolInfo:
 
 @dataclass(frozen=True)
 class BookInfo:
+    """共享书籍资料。详情扩展字段均为字符串，未取得时留空；简介只含纯文本。"""
+
     id: str
     name: str
     url: str
@@ -43,6 +45,9 @@ class BookInfo:
     status: str
     last_update: str
     tags: tuple[str, ...] = ()
+    region: str = ""
+    language: str = ""
+    description: str = ""
 
     def __post_init__(self):
         object.__setattr__(self, "tags", tuple(self.tags))

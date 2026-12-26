@@ -5,6 +5,7 @@ import os
 import queue
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -37,8 +38,24 @@ def _require_entry():
         raise SystemExit("仅允许在 Windows 或 Linux 无参数、非优化模式启动固定双角色验证")
 
 
+def _session_temp(base, candidate):
+    # 有些 Windows 会话只能写入本地 Temp 的一级子目录。绝不跟随重解析点，
+    # 也不把外部 TEMP、深层目录或路径别名当作隔离区。测试根仍须独占新建。
+    path = Path(candidate)
+    if path.parent != base or not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", path.name):
+        return base
+    info = path.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        or path.resolve(strict=True) != path
+    ):
+        raise PairError("会话临时目录不是普通本地目录")
+    return path
+
+
 def _local_temp():
-    # 不让 TEMP、HOME、cwd 或命令行指定本次运行的根或其父目录。
+    # 系统目录为唯一锚点，不接受命令行路径。
     if sys.platform == "linux":
         base = Path("/tmp")
         if base.resolve(strict=True) != base or not base.is_dir() or not base.stat().st_mode & 0o1000:
@@ -59,7 +76,7 @@ def _local_temp():
         base = Path(buffer.value) / "Temp"
         if base.resolve(strict=True) != base or not base.is_dir():
             raise PairError("系统本地临时目录不存在或经过重定向")
-        return base
+        return _session_temp(base, os.environ.get("TEMP", ""))
     finally:
         if buffer:
             free(ctypes.cast(buffer, ctypes.c_void_p))
@@ -131,12 +148,21 @@ def _launch(root, role, mode, peers):
         marker.write(ticket.encode("ascii") + b"\n")
     # 新进程仅继承固定管道/日志；无 PATH、凭证、代理、PYTHON* 或锁句柄。
     env = {name: os.environ[name] for name in ("SystemRoot", "WINDIR") if name in os.environ}
+    executable = sys.executable
+    if sys.platform == "win32":
+        # 子进程仍会独立从已知文件夹验证该路径，然后切换到各自的私有运行目录。
+        env["TEMP"] = str(root.parent)
+        if sys.prefix != sys.base_prefix:
+            # Windows venv 启动器本身会成为父进程。直接运行同一基础解释器，
+            # 保留虚拟环境入口路径，让票据核对和超时回收始终针对真实子进程。
+            executable = sys._base_executable
+            env["__PYVENV_LAUNCHER__"] = sys.executable
     # 包装和登记先于启动；Popen 成功立即填入句柄，线程失败也走统一回收。
     peer = _Peer(role)
     peers.append(peer)
     with (private / "worker.log").open("xb") as error_log:
         peer.process = subprocess.Popen(
-            [sys.executable, "-I", "-S", "-B", "-u", str(WORKER)],
+            [executable, "-I", "-S", "-B", "-u", str(WORKER)],
             cwd=private,
             env=env,
             stdin=subprocess.PIPE,
@@ -202,27 +228,32 @@ def _reap(peers):
     return len(exited) == len(started)
 
 
-def _run_pair(*, probe=False, crash=False):
-    if probe and crash:
-        raise PairError("设施自测不能运行引擎异常退出场景")
+def _run_pair(*, probe=False, crash=False, mcp=False):
+    if sum((probe, crash, mcp)) > 1:
+        raise PairError("双角色验证模式不能混用")
     base = _local_temp()
     root = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX, dir=base))
     if root.resolve(strict=True) != root or root.parent != base:
         raise PairError("新建测试根不是预期的私有路径，不启动角色")
     peers = []
     try:
-        (root / "shared").mkdir()
+        (root / "shared").mkdir(mode=0o700)
         for role in ROLES:
             private = root / role
             for name in ("home", "downloads", "runtime", "pytest"):
                 (private / name).mkdir(parents=True)
             (private / "sentinel.txt").write_bytes(role.encode("ascii"))
         deadline = time.monotonic() + PAIR_TIMEOUT
-        mode = "probe" if probe else "crash" if crash else "engine"
+        mode = "probe" if probe else "crash" if crash else "mcp" if mcp else "engine"
         a, b = (_launch(root, role, mode, peers) for role in ROLES)
         for peer in (a, b):
             peer.expect(f"ready-{peer.role}", deadline)
-        _scenario(a, b, deadline, crash=crash)
+        if mcp:
+            from tests.offline_mcp_pair import scenario
+
+            scenario(a, b, deadline)
+        else:
+            _scenario(a, b, deadline, crash=crash)
         for peer in (a, b):
             expected = CRASH_EXIT if crash and peer is a else 0
             if peer.process.wait(timeout=_remaining(deadline)) != expected:

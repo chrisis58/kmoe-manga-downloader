@@ -8,7 +8,7 @@ import shutil
 import zlib
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 from uuid import uuid4
 
 import aiofiles
@@ -21,6 +21,10 @@ from ..errors import BusinessError
 from ..views import Notice
 from .request import FileRequest
 
+if TYPE_CHECKING:
+    from .root import RestrictedRoot
+
+_Root = Optional["RestrictedRoot"]
 _RANGE = re.compile(r"bytes +([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20}|\*)", re.IGNORECASE)
 _Feedback = Callable[[str, int], None]
 
@@ -98,6 +102,14 @@ async def _file_io(operation, *, cancelling: bool = False, action: str = "文件
         raise cancelled
 
 
+async def target_exists(path: str, root: _Root) -> bool:
+    """接收后每次等待结束都重新核对，不把边界不明的文件判为可跳过。"""
+    try:
+        return await _file_io(asyncio.to_thread(root.exists if root is not None else os.path.exists, path))
+    except OSError:
+        raise BusinessError(51, diagnostic="FILE_IO_FAILED") from None
+
+
 async def _gzip_chunks(content, block_size: int):
     """每个成员独立核对 gzip 头、CRC 和原长；限制每次解码的输出量。"""
     decoder = None
@@ -118,18 +130,27 @@ async def _gzip_chunks(content, block_size: int):
 
 
 async def write_response(
-    content, path: str, offset: int, block_size: int, advance: Callable[[int], None], *, expected: Optional[int] = None, gzip_encoded: bool = False
+    content,
+    path: str,
+    offset: int,
+    block_size: int,
+    advance: Callable[[int], None],
+    *,
+    expected: Optional[int] = None,
+    gzip_encoded: bool = False,
+    root: _Root = None,
 ) -> None:
     """普通流直接续传；gzip 独占暂存，所有成员校验通过且文件关闭后才替换普通断点。"""
     output = None
     cancelling = False
     target = os.path.join(os.path.dirname(path), f".kmdr-{uuid4().hex}.tmp") if gzip_encoded else path
     mode = "xb" if gzip_encoded else ("ab" if offset else "wb")
+    fs = root if root is not None else os
 
     async def open_output():
         # 在受保护的操作内接管句柄，即使等待打开时被取消也能在 finally 关闭。
         nonlocal output
-        output = await aiofiles.open(target, mode)
+        output = await asyncio.to_thread(root.open, target, mode) if root is not None else await aiofiles.open(target, mode)
 
     try:
         try:
@@ -140,7 +161,7 @@ async def write_response(
                     continue
                 if expected is not None and len(chunk) > expected:
                     raise ClientPayloadError("响应体超出声明范围")
-                written = await _file_io(output.write(chunk))
+                written = await _file_io(asyncio.to_thread(output.write, chunk) if root is not None else output.write(chunk))
                 if written != len(chunk):
                     raise OSError("未能写入完整数据块")
                 advance(written)
@@ -153,13 +174,14 @@ async def write_response(
             raise
         finally:
             if output is not None:
-                await _file_io(output.close(), cancelling=cancelling, action="关闭文件")
+                close = asyncio.to_thread(output.close) if root is not None else output.close()
+                await _file_io(close, cancelling=cancelling, action="关闭文件")
         if gzip_encoded:
-            await _file_io(asyncio.to_thread(os.replace, target, path))
+            await _file_io(asyncio.to_thread(fs.replace, target, path))
     except BaseException as failure:
         if gzip_encoded and output is not None:
             with suppress(FileNotFoundError):
-                await _file_io(asyncio.to_thread(os.remove, target), cancelling=isinstance(failure, asyncio.CancelledError), action="删除暂存")
+                await _file_io(asyncio.to_thread(fs.remove, target), cancelling=isinstance(failure, asyncio.CancelledError), action="删除暂存")
         raise
 
 
@@ -199,24 +221,26 @@ def _stream_range(response, offset: int) -> tuple[int, Optional[int], Optional[i
     return start, total, expected
 
 
-def _length(path: str) -> int:
+def _length(path: str, root: _Root) -> int:
     try:
-        return os.path.getsize(path)
+        return root.size(path) if root is not None else os.path.getsize(path)
     except FileNotFoundError:
         return 0
 
 
-async def _stream(request: FileRequest, path: str, meter: TransferProgress, resumable: bool, retries: int) -> None:
+async def _stream(request: FileRequest, path: str, meter: TransferProgress, resumable: bool, retries: int, root: _Root) -> None:
     block_size = 8192
     for attempt in range(retries + 1):
-        offset = await asyncio.to_thread(_length, path) if resumable else 0
+        offset = await _file_io(asyncio.to_thread(_length, path, root)) if resumable else 0
         gzip_encoded = False
         try:
             async with request.open(f"bytes={offset}-" if offset else None) as response:
                 offset, total, expected = _stream_range(response, offset)
                 gzip_encoded = _encoding(response) == "gzip"
                 meter.start(offset, total)
-                await write_response(response.content, path, offset, block_size, meter.advance, expected=expected, gzip_encoded=gzip_encoded)
+                await write_response(
+                    response.content, path, offset, block_size, meter.advance, expected=expected, gzip_encoded=gzip_encoded, root=root
+                )
             return
         except (ClientError, asyncio.TimeoutError, OSError) as error:
             if attempt == retries:
@@ -269,6 +293,10 @@ class _Part:
     start: int
     size: int
     number: int
+    root: _Root
+
+    def length(self) -> int:
+        return _length(self.path, self.root)
 
 
 def _check_part_range(response, start: int, end: int, total: int) -> None:
@@ -283,9 +311,10 @@ def _check_part_range(response, start: int, end: int, total: int) -> None:
 
 def _recover_part(part: _Part, initial: int) -> int:
     # 中途断流保留可续传的短片；失败时恰好写满的文件不能在重试或重启时冒充已完成断点。
-    length = _length(part.path)
+    length = part.length()
     if length == part.size:
-        os.truncate(part.path, initial)
+        fs = part.root if part.root is not None else os
+        fs.truncate(part.path, initial)
         return initial
     return length
 
@@ -298,7 +327,7 @@ async def _part(request: FileRequest, part: _Part, meter: PartProgress, retries:
         meter.phase(Phase.DOWNLOADING)
 
     for attempt in range(retries + 1):
-        offset = await asyncio.to_thread(_length, part.path)
+        offset = await _file_io(asyncio.to_thread(part.length))
         meter.align(part.start, offset, part.size)
         if offset >= part.size:
             return  # 超长的旧断点留待统一校验报错，不能擅自截短或误合并。
@@ -311,7 +340,7 @@ async def _part(request: FileRequest, part: _Part, meter: PartProgress, retries:
                     raise RangeNotSupportedError
                 _check_part_range(response, start, end, meter.total)
                 writing = True
-                await write_response(response.content, part.path, offset, 8192, advance, expected=part.size - offset)
+                await write_response(response.content, part.path, offset, 8192, advance, expected=part.size - offset, root=part.root)
         except (ClientError, asyncio.TimeoutError, OSError):
             # 主动取消不代表数据损坏，仍按原规则保留阻塞写入已经完成的断点。
             if writing:
@@ -330,17 +359,18 @@ async def _part(request: FileRequest, part: _Part, meter: PartProgress, retries:
     raise BusinessError(51, diagnostic="PART_REQUEST_FAILED")
 
 
-def _merge(parts: tuple[_Part, ...], output: str) -> None:
-    if any(_length(part.path) != part.size for part in parts):
+def _merge(parts: tuple[_Part, ...], output: str, root: _Root) -> None:
+    if any(part.length() != part.size for part in parts):
         raise BusinessError(51, diagnostic="PART_SIZE_MISMATCH")
-    with open(output, "wb") as target:
+    open_file = root.open if root is not None else open
+    with open_file(output, "wb") as target:
         for part in parts:
-            with open(part.path, "rb") as source:
+            with open_file(part.path, "rb") as source:
                 shutil.copyfileobj(source, target)
 
 
 async def _parts(request: FileRequest, parts: tuple[_Part, ...], meter: PartProgress, retries: int) -> None:
-    lengths = await asyncio.to_thread(lambda: [_length(part.path) for part in parts])
+    lengths = await _file_io(asyncio.to_thread(lambda: [part.length() for part in parts]))
     for part, length in zip(parts, lengths):
         meter.align(part.start, length, part.size)
     meter.phase(Phase.DOWNLOADING)
@@ -358,14 +388,21 @@ async def _parts(request: FileRequest, parts: tuple[_Part, ...], meter: PartProg
         # gather 在首个失败时不负责收回同伴。退出前必须等到所有文件句柄真正关闭。
         for worker in workers:
             worker.cancel()
-        await _file_io(asyncio.gather(*workers, return_exceptions=True), settle=not isinstance(error, RangeNotSupportedError))
+        fallback = isinstance(error, RangeNotSupportedError)
+        results = await _file_io(asyncio.gather(*workers, return_exceptions=True), settle=not fallback)
+        if fallback:
+            # 仅不支持范围才允许回退。忽略收尾取消，但不能吞掉并发分片的来源或文件访问拒绝。
+            for result in results:
+                if isinstance(result, Exception) and not isinstance(result, RangeNotSupportedError):
+                    raise result from None
         raise
 
 
 def _remove_parts(parts: tuple[_Part, ...]) -> None:
     for part in parts:
         try:
-            os.remove(part.path)
+            fs = part.root if part.root is not None else os
+            fs.remove(part.path)
         except FileNotFoundError:
             pass
         except OSError:
@@ -382,11 +419,16 @@ async def download_file(
     callback: Optional[Callable[[], None]] = None,
     report: Optional[ProgressReporter] = None,
     feedback: Optional[_Feedback] = None,
+    root: _Root = None,
 ) -> Optional[tuple[Notice, ...]]:
     """返回本次发布警告，None 表示跳过。回退仍由同一出口发布和回调。"""
-    if await asyncio.to_thread(os.path.exists, target):
+    if await target_exists(target, root):
         return None
-    await _file_io(asyncio.to_thread(os.makedirs, os.path.dirname(target) or ".", exist_ok=True))
+    directory = os.path.dirname(target) or "."
+    if root is None:
+        await _file_io(asyncio.to_thread(os.makedirs, directory, exist_ok=True))
+    else:
+        await _file_io(asyncio.to_thread(root.makedirs, directory))
     meter = TransferProgress(report, feedback)
     meter.phase(Phase.WAITING)
     parts = ()
@@ -395,7 +437,8 @@ async def download_file(
             total = await _probe(request)
             size = determine_chunk_size(file_size=total)
             parts = tuple(
-                _Part(f"{target}.mp.{i:03d}.downloading", start, min(size, total - start), i) for i, start in enumerate(range(0, total, size), 1)
+                _Part(f"{target}.mp.{i:03d}.downloading", start, min(size, total - start), i, root)
+                for i, start in enumerate(range(0, total, size), 1)
             )
             meter = PartProgress(report, total, feedback)
             await _parts(request, parts, meter, retry_times)
@@ -410,14 +453,15 @@ async def download_file(
     if multipart:
         temporary = target + ".mp.downloading"
         meter.phase(Phase.MERGING)
-        await _file_io(asyncio.to_thread(_merge, parts, temporary))
+        await _file_io(asyncio.to_thread(_merge, parts, temporary, root))
     else:
         temporary = target + ".downloading"
-        await _stream(request, temporary, meter, resumable, retry_times)
+        await _stream(request, temporary, meter, resumable, retry_times, root)
 
     meter.phase(Phase.PUBLISHING)
     await asyncio.sleep(0)  # 在提交不可中止的重命名前接收已经发出的取消。
-    rename = asyncio.get_running_loop().run_in_executor(None, os.rename, temporary, target)
+    fs = root if root is not None else os
+    rename = asyncio.get_running_loop().run_in_executor(None, fs.rename, temporary, target)
     await _file_io(rename, settle=True)
     if parts:
         await _file_io(asyncio.to_thread(_remove_parts, parts), settle=True)

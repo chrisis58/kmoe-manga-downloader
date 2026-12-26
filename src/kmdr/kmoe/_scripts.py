@@ -1,7 +1,8 @@
 """识别站点的少数内联调用；只做词法切分和括号匹配，不执行脚本。"""
 
+import json
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from html.parser import HTMLParser
 from typing import Optional
 
@@ -155,3 +156,56 @@ def literal(tokens: tuple[str, ...]) -> Optional[str]:
     if len(tokens) == 1 and tokens[0][0] in "\"'":
         return tokens[0][1:-1]
     return None
+
+
+def _decode_string(raw: str) -> str:
+    """仅转换普通引号字符串的常见转义；不接受损坏的转义或孤立代理码。"""
+
+    def escape(match):
+        token = match[0]
+        if token == '"':
+            return r"\""
+        if token == r"\'":
+            return "'"
+        if token.startswith(r"\x"):
+            return r"\u00" + token[2:]
+        return token
+
+    try:
+        text = json.loads('"' + re.sub(r'\\(?:x[\da-fA-F]{2}|.)|"', escape, raw) + '"')
+        text.encode("utf-8")
+        return text
+    except ValueError:
+        return ""
+
+
+def description_markup(scripts: Iterable[str]) -> str:
+    """只认唯一的顶层静态赋值；不求值表达式，也不从函数体或分支中猜测结果。"""
+    found = None
+    for script in scripts:
+        if "div_desc_content" not in script:
+            continue
+        tokens = tuple(_tokens(script))
+        expected = []
+        for i, token in enumerate(tokens):
+            if token in _CLOSE:
+                expected.append(_CLOSE[token])
+            elif token in _CLOSERS:
+                if not expected or expected.pop() != token:
+                    return ""
+            elif token == _UNTERMINATED or len(expected) > _MAX_NESTING:
+                return ""
+            if token != "document" or tokens[i + 1 : i + 4] != (".", "getElementById", "("):
+                continue
+            if literal(tokens[i + 4 : i + 5]) != "div_desc_content" or tokens[i + 5 : i + 8] != (")", ".", "innerHTML"):
+                continue
+            if found is not None or expected or (i and tokens[i - 1] != ";"):
+                return ""
+            if tokens[i + 8 : i + 9] != ("=",) or tokens[i + 10 : i + 11] not in ((), (";",)):
+                return ""
+            found = literal(tokens[i + 9 : i + 10])
+            if found is None:
+                return ""
+        if expected:
+            return ""
+    return _decode_string(found) if found else ""

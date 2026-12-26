@@ -6,7 +6,7 @@ import re
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 
 from aiohttp import ClientError, ClientOSError, ClientResponse, ClientResponseError, ClientSession, ClientTimeout, ServerDisconnectedError
 from bs4 import BeautifulSoup
@@ -101,16 +101,35 @@ class KmoeClient:
     代理、连接池、超时和 User-Agent 由会话所有者管理。
     """
 
-    def __init__(self, session: ClientSession, base_url: str, *, before_credentials: Optional[Callable[[str], None]] = None):
-        """可选同步检查在每次发送登录表单或显式凭证前接收实际来源，抛错即停止。"""
+    def __init__(
+        self,
+        session: ClientSession,
+        base_url: str,
+        *,
+        before_credentials: Optional[Callable[[str], None]] = None,
+        before_request: Optional[Callable[[str], None]] = None,
+    ):
+        """可选同步检查分别在站点请求和交付登录表单或显式凭证前接收实际来源，抛错即停止。
+
+        before_request 还会在 aiohttp 每次尝试时复核，应可重复调用；启用后请求级中间件替代会话级中间件。
+        """
         self._session = session
         self._base = _origin(base_url)
         self._before_credentials = before_credentials
+        self._before_request = before_request
         if URL(base_url).raw_path != "/" or "?" in base_url or "#" in base_url:
             raise ValueError("基础地址只应包含站点来源")
 
+    async def _check_attempt(self, request, send):
+        # 复用连接中断时，aiohttp 可能在同一次 session.request 内再次发出 GET 或 HEAD。
+        self._before_request(str(request.url.origin()))
+        return await send(request)
+
     @asynccontextmanager
     async def _response(self, method: str, url: URL, *, login_redirect: bool = False, guest: bool = False, **kwargs):
+        if self._before_request is not None:
+            self._before_request(str(url.origin()))
+            kwargs["middlewares"] = (self._check_attempt, *kwargs.get("middlewares", ()))
         if self._before_credentials and not guest and (kwargs.get("cookies") or kwargs.get("data")):
             self._before_credentials(str(url.origin()))
         # 不自动携带本次认证信息去往重定向地址，也不让会话的默认状态检查抢先处理。
@@ -168,7 +187,8 @@ class KmoeClient:
         """查询指定页；能识别的空页正常返回，不代换成默认搜索页。"""
         if type(page) is not int or page < 1:
             raise ValueError("搜索页码须为正整数")
-        route = f"/l/{quote(keyword, safe='')},all,all,sortpoint,all,all,none/{page}.htm"
+        # 站点分页路径沿用表单编码：空格用 +，字面加号用 %2B；%20 可能被拒绝。
+        route = f"/l/{quote_plus(keyword, safe='')},all,all,sortpoint,all,all,none/{page}.htm"
         async with self._response("GET", URL(f"{self._base}{route}", encoded=True), cookies=cookies, login_redirect=True) as response:
             return parse_search(await _text(response, "SEARCH_TEXT_INVALID"), page)
 
@@ -217,9 +237,9 @@ class KmoeClient:
         """获取 Refer 来源。状态成功后立即同步通知一次，再读取正文。
 
         业务拒绝、解析失败或正文读取中断不撤回已经发出的通知。不重放取源请求；
-        只有该请求用防重放中间件替代 aiohttp 会话级中间件，不修改会话。
+        该请求用防重放中间件替代 aiohttp 会话级中间件，不修改会话。
         调用方须直接通过会话连接参数、默认请求头或本方法的 Cookie 提供 Refer 所需信息，
-        不可依赖会话级中间件为 Refer 注入必须的请求数据；其他请求仍使用原中间件。
+        不可依赖会话级中间件为 Refer 注入必须的请求数据；未启用 before_request 时其他请求仍使用原中间件。
         """
         if on_response is not None and (inspect.iscoroutinefunction(on_response) or inspect.iscoroutinefunction(on_response.__call__)):
             raise TypeError("Refer 响应通知必须是同步函数")

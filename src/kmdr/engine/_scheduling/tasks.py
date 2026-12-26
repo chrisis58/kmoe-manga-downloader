@@ -22,13 +22,21 @@ from .progress import BatchProgress
 
 if TYPE_CHECKING:
     from .._downloads.planning import PlanBinding
+    from .._transfer.root import RestrictedRoot
 
 DEFAULT_QUEUE_SIZE = 1024
 DEFAULT_HISTORY_LIMIT = 128
 
 
-def _inspect(targets: tuple[str, ...]) -> tuple[tuple[str, bool], ...]:
-    return tuple((os.path.normcase(os.path.realpath(path)), os.path.exists(path)) for path in targets)
+def _inspect(targets: tuple[str, ...], *, root: Optional["RestrictedRoot"] = None) -> tuple[tuple[str, bool], ...]:
+    if root is None:
+        return tuple((os.path.normcase(os.path.realpath(path)), os.path.exists(path)) for path in targets)
+    # 根已固定，子路径不允许别名；realpath 本身会沿链接访问尚未授权的位置。
+    try:
+        return tuple((os.path.normcase(path), root.exists(path)) for path in targets)
+    except (OSError, ValueError):
+        pass
+    raise BusinessError(41, diagnostic="dest")
 
 
 def _spawn(coro) -> asyncio.Task:
@@ -106,6 +114,7 @@ class DownloadTaskManager:
 
     async def submit(self, binding: "PlanBinding") -> SubmissionResult:
         self._check_running()
+        root = self._context.restricted_root()
         if not binding.view.selected:
             return SubmissionResult(None, binding.view.warnings)
 
@@ -113,11 +122,12 @@ class DownloadTaskManager:
         # 若检查结果可能失效则重查；复核、容量检查、发布之间没有挂起点。
         done = asyncio.get_running_loop().create_future()
         changed: set[str] = set()
+        inspect = _inspect if root is None else partial(_inspect, root=root)
         self._preparing[done] = changed
         try:
             while True:
                 changed.clear()
-                scan = _spawn(asyncio.to_thread(_inspect, binding.targets))
+                scan = _spawn(asyncio.to_thread(inspect, binding.targets))
                 await _join_close(scan)
                 self._check_running()
                 paths = scan.result()
@@ -227,7 +237,13 @@ class DownloadTaskManager:
 
     async def _run(self, job: _Job, context: ExecutionContext) -> VolumeResult:
         task = job.task
-        exists = await asyncio.to_thread(os.path.exists, task.target_path)
+        root = self._context.restricted_root()
+        if root is None:
+            exists = await asyncio.to_thread(os.path.exists, task.target_path)
+        else:
+            from .._transfer.files import target_exists
+
+            exists = await target_exists(task.target_path, root)
         job.validate()
         if exists:
             return VolumeResult(task.volume, VolumeState.SKIPPED, task.task_id, skip_reason=SkipReason.EXISTS)

@@ -110,6 +110,11 @@ class DefaultAuthenticator(Authenticator):
         if request.username is not None and request.auto_save:
             # 选站也会等待网络。已有明确冲突时立即拒绝，选站后由存储再次检查和登记。
             (await self._context.accounts()).check_login(request.username)
+        if request.username is None and self._context.access_policy is not None:
+            # 服务没有交互登录路径。没有当前登录时，不能让匿名选站失败掩盖错误 21。
+            self._context.restricted_root()
+            accounts = await self._context.accounts()
+            accounts.capture(await accounts.current_for_update())
         site = await select_site(self._context, request.connection, credentials_required=True)
         return await self._on_site(request, site)
 

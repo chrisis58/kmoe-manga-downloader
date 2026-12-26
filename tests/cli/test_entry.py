@@ -123,6 +123,7 @@ def test_occupied_config_blocks_commands_before_io_and_prompts(isolated_config, 
                     ["search", "样本"],
                     ["download"],
                     ["download", "--explain", "--num-workers", "0"],
+                    ["config", "-l"],
                     ["config", "-s", "retry=4"],
                     ["pool", "add", "-u", ACCOUNT],
                     ["profile", "list"],
@@ -132,6 +133,14 @@ def test_occupied_config_blocks_commands_before_io_and_prompts(isolated_config, 
         assert not isolated_config.exists()
 
     asyncio.run(exercise())
+
+
+def test_verbose_config_never_prints_service_token(isolated_config, capsys):
+    secret = "A" * 43
+    isolated_config.write_text(json.dumps({"mcp": {"access_token": secret}}), encoding="ascii")
+    assert execute(["-v", "config", "-l"]) == 0
+    out, err = capsys.readouterr()
+    assert secret not in out + err and "access_token" not in out + err
 
 
 def test_startup_invalid_and_config_repair(isolated_config, capsys):

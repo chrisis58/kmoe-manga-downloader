@@ -43,7 +43,7 @@ _HINTS = {
 # 只接受固定的解析位置和参数名；不能把服务器返回的字符串当作诊断标识。
 _DIAGNOSTICS = {
     41: {"num_workers", "queue_size", "history_limit", "retry", "format", "dest", "proxy", "callback", "selection", "min_interval"},
-    51: {"FILE_REQUEST_FAILED", "PART_REQUEST_FAILED", "PART_SIZE_MISMATCH", "FILE_IO_FAILED"},
+    51: {"FILE_ORIGIN_DENIED", "FILE_REQUEST_FAILED", "PART_REQUEST_FAILED", "PART_SIZE_MISMATCH", "FILE_IO_FAILED"},
     53: {
         "SEARCH_TEXT_INVALID",
         "SEARCH_RESPONSE_INVALID",
@@ -97,6 +97,8 @@ class BusinessError(RuntimeError):
         self.reason = _REASONS[code]
         self.hint = _HINTS.get(code)
         self.diagnostic = diagnostic if type(diagnostic) is str and diagnostic in _DIAGNOSTICS.get(code, ()) else None
+        if self.diagnostic == "FILE_ORIGIN_DENIED":
+            self.reason = "文件下载来源未授权"
         super().__init__(self.reason)
 
     @property

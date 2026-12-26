@@ -15,6 +15,7 @@ from ..errors import BusinessError
 from ..requests import ConnectionOptions, DownloadOptions
 from ..views import ConfigView, Notice, OperationResult
 from .projection import config_view
+from .service import ServiceToken
 
 _DEFAULTS = dict.fromkeys(("option", "base_url", "username", "cookie", "cred_pool"))
 _CONFIRMED_MIRROR = "_kmdr_confirmed_mirror_origin_v1"
@@ -63,15 +64,34 @@ def _read(target: ConfigTarget) -> Optional[dict]:
     return _decode(raw)
 
 
-def _write(target: ConfigTarget, payload: bytes) -> None:
+def _check_private(target: ConfigTarget, temporary: Optional[Path] = None) -> bool:
+    from .privacy import check_private
+
     target.check()
+    shared = check_private(target.source)
+    if target.source != target.path:
+        shared = check_private(target.path) or shared
+    if temporary is not None:
+        shared = check_private(temporary) or shared
+    return shared
+
+
+def _write(target: ConfigTarget, payload: bytes, *, private: bool = False) -> bool:
+    target.check()
+    shared = False
     stream = NamedTemporaryFile(dir=target.path.parent, delete=False)
     temporary = Path(stream.name)
     try:
         with stream:
+            if private:
+                shared = _check_private(target, temporary)
             stream.write(payload)
-        target.check()
+        if private:
+            shared = _check_private(target, temporary) or shared
+        else:
+            target.check()
         os.replace(temporary, target.path)
+        return shared
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
@@ -123,6 +143,7 @@ class ConfigStore:
         self._lock = asyncio.Lock()
         self._reset_epoch = object()
         self._closed = False
+        self._warned_shared = False
         self._dirty = data is None
         self._data = data if data is not None else _DEFAULTS.copy()
         self._login = CredentialSnapshot(self._data["cookie"], self._data.get("username")) if self._data.get("cookie") else None
@@ -166,6 +187,61 @@ class ConfigStore:
 
     def view(self) -> ConfigView:
         return config_view(self.base_url, self._data.get("option") or {})
+
+    def download_directory(self) -> Optional[str]:
+        """受限启动需区分未配置和明确给出但无效的目录，不能从展示视图推断。"""
+        self._check_open()
+        options = self._data.get("option") or {}
+        if "dest" not in options:
+            return None
+        value = options["dest"]
+        if type(value) is not str or not value.strip() or "\0" in value:
+            raise BusinessError(41, diagnostic="dest")
+        return value
+
+    def _warn_shared(self) -> None:
+        if not self._warned_shared:
+            import logging
+
+            self._warned_shared = True
+            logging.getLogger(__name__).warning("其他用户或组可能读取配置中的登录凭证和 MCP 令牌，请核对文件的读取权限。")
+
+    async def service_token(self, candidate: Optional[ServiceToken] = None, *, reset: bool = False) -> tuple[Optional[ServiceToken], bool]:
+        """在与账号保存共用的写锁内作出首次启用或替换决定。"""
+        self._check_open()
+        epoch = self._reset_epoch
+        async with self._lock:
+            self._check_open()
+            try:
+                shared = await asyncio.to_thread(_check_private, self._target)
+            except (OSError, BusinessError):
+                private = False
+            else:
+                if shared:
+                    self._warn_shared()
+                private = True
+            if not private:
+                error = BusinessError(11)
+                error.hint = "请检查配置文件和所在目录的私有权限，并移除不安全的链接。"
+                raise error
+            if epoch is not self._reset_epoch:
+                raise BusinessError(11)
+            if not reset and "mcp" in self._data:
+                node = self._data["mcp"]
+                try:
+                    return ServiceToken(node["access_token"]), False
+                except (KeyError, TypeError, BusinessError):
+                    pass
+                error = BusinessError(11)
+                error.hint = "服务令牌配置损坏，请在本机执行 kmdr mcp token reset。"
+                raise error
+            if candidate is None:
+                return None, False
+            if await self._flush_locked(token=candidate) or epoch is not self._reset_epoch:
+                error = BusinessError(11)
+                error.hint = "未能保存服务令牌，请检查配置权限后重试。"
+                raise error
+            return candidate, True
 
     def download_number(self, key: str, default: int) -> int:
         """仅在缺键时使用缺省值。显式 null、布尔、字符串等不是整数。"""
@@ -261,7 +337,9 @@ class ConfigStore:
     async def reset(self) -> OperationResult:
         self._check_open()
         self._reset_epoch = object()
-        if self._data == _DEFAULTS:
+        # 首次启用服务的候选可能已经在写入，但尚未发布到 _data。
+        # 此时也须用新的默认快照排队保存，不能让旧快照在重开后复活。
+        if self._data == _DEFAULTS and not self._lock.locked() and not self._dirty:
             return OperationResult(False)
         self._login = None
         self._members = ()
@@ -319,14 +397,21 @@ class ConfigStore:
         async with self._lock:
             return await self._flush_locked()
 
-    async def _flush_locked(self, *, confirmation: Optional[str] = None) -> tuple[Notice, ...]:
-        if not self._dirty and confirmation is None:
+    async def _flush_locked(self, *, confirmation: Optional[str] = None, token: Optional[ServiceToken] = None) -> tuple[Notice, ...]:
+        if not self._dirty and confirmation is None and token is None:
             return ()
         epoch = self._reset_epoch
         data = self._data
-        record = data if confirmation is None else {**data, _CONFIRMED_MIRROR: confirmation}
+        # 待确认字段只加入本次写入快照，失败时不进入关闭重试。
+        staged = {}
+        if confirmation is not None:
+            staged[_CONFIRMED_MIRROR] = confirmation
+        if token is not None:
+            staged["mcp"] = {"access_token": token.value}
+        record = {**data, **staged}
         payload = json.dumps(record, ensure_ascii=True, allow_nan=False, indent=4).encode("ascii")
-        writing = asyncio.create_task(asyncio.to_thread(_write, self._target, payload))
+        options = {"private": True} if "mcp" in record else {}
+        writing = asyncio.create_task(asyncio.to_thread(_write, self._target, payload, **options))
         cancelled = None
         while not writing.done():
             try:
@@ -337,14 +422,16 @@ class ConfigStore:
             except (BusinessError, OSError):
                 break
         try:
-            writing.result()
+            shared = writing.result()
         except (BusinessError, OSError):
             warnings = (Notice.SAVE_FAILED,)
         else:
             self._dirty = data is not self._data
-            # 镜像切换持同一把锁。写入期间只有 reset 能撤销本次确认；不覆盖并发账号及选项变更。
-            if confirmation is not None and epoch is self._reset_epoch:
-                self._data = {**self._data, _CONFIRMED_MIRROR: confirmation}
+            # 写入期间只有 reset 能撤销本次确认；不覆盖并发账号及选项变更。
+            if staged and epoch is self._reset_epoch:
+                self._data = {**self._data, **staged}
+            if shared:
+                self._warn_shared()
             warnings = ()
         if cancelled is not None:
             raise cancelled

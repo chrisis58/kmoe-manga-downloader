@@ -24,12 +24,19 @@ jobs:
         # 26.04 没有 setup-python 的 3.9 发行包。
         os: [ubuntu-22.04, windows-latest, macos-latest]
         python: ['3.9', '3.13']
+        # 默认六组不装 SDK；另在服务支持的版本上下界验证 extra。
+        include:
+          - {os: ubuntu-22.04, python: '3.11', mcp: true}
+          - {os: ubuntu-22.04, python: '3.14', mcp: true}
+          - {os: windows-latest, python: '3.11', mcp: true}
+          - {os: windows-latest, python: '3.14', mcp: true}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
       PYTHONIOENCODING: utf-8
       # 历史样本固定比较 UTF-8 与 GBK；另有专测验证 CP1252 解码歧义必须拒绝。
       PYTHONUTF8: '1'
+      PROJECT: ${{ matrix.mcp && '.[mcp]' || '.' }}
 
     steps:
     - name: Checkout code
@@ -45,16 +52,16 @@ jobs:
     - name: Install dependencies and project
       run: |
         python -m pip install --upgrade pip
-        python -m pip install pytest -e .
+        python -m pip install pytest -e "${{ env.PROJECT }}"
 
     - name: Collect offline suite
-      run: python -B -m tests.offline --collect-only -q tests
+      run: python -B -m tests.offline ${{ matrix.mcp && '--mcp' || '' }} --collect-only -q tests
 
     - name: Exercise cold imports and the headless caller in separate interpreters
       shell: bash
       run: |
         set -eu
-        for node in tests/kmoe/check_isolation.py tests/lifecycle/check_cold.py \
+        for node in tests/kmoe/check_isolation.py tests/lifecycle/check_cold.py tests/lifecycle/check_mcp_entry.py \
           'tests/lifecycle/check_legacy.py::test_legacy_mirror[missing]' \
           'tests/lifecycle/check_legacy.py::test_legacy_mirror[stored]' \
           'tests/contracts/check_imports.py::test_import[kmdr.core]' \
@@ -66,8 +73,12 @@ jobs:
           python -B -m tests.offline -q "$node"
         done
 
+    - name: Exercise the service without importing the terminal
+      if: matrix.mcp
+      run: python -B -m tests.offline --mcp -q tests/mcp/check_cold_service.py
+
     - name: Run offline suite without site credentials
-      run: python -B -m tests.offline -q -rs tests
+      run: python -B -m tests.offline ${{ matrix.mcp && '--mcp' || '' }} -q -rs tests
 
     - name: Check process exclusivity, normal release and abrupt exit
       if: runner.os == 'Windows' || runner.os == 'Linux'
@@ -77,8 +88,12 @@ jobs:
         python -B -m tests.offline_pair_probe
         python -B -m tests.offline_pair
 
+    - name: Check process exclusivity during service shutdown and restart
+      if: matrix.mcp && (runner.os == 'Windows' || runner.os == 'Linux')
+      run: python -B -m tests.offline_mcp_pair
+
     - name: Prepare build and test wheels
-      run: python -m pip wheel --wheel-dir "${{ runner.temp }}/dependencies" . pytest poetry-core "poetry-dynamic-versioning>=1,<2"
+      run: python -m pip wheel --wheel-dir "${{ runner.temp }}/dependencies" "${{ env.PROJECT }}" pytest poetry-core "poetry-dynamic-versioning>=1,<2"
 
     - name: Rebuild offline and exercise installed distribution outside checkout
-      run: python -B -m tests.packaging.verify "${{ runner.temp }}/dependencies"
+      run: python -B -m tests.packaging.verify "${{ runner.temp }}/dependencies" ${{ matrix.mcp && '--mcp' || '' }}

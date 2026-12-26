@@ -1,4 +1,4 @@
-"""从仓库根目录运行：python -m tests.offline [pytest 参数]。不启动真实站点测试。"""
+"""从仓库根目录运行：python -m tests.offline [--mcp] [pytest 参数]。不启动真实站点测试。"""
 
 import io
 import os
@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -60,8 +61,8 @@ def _guard(root):
             address = args[1]
             if isinstance(address, tuple) and address[0] not in {"127.0.0.1", "::1"}:
                 raise OutsideSandbox("离线验证只允许绑定回环地址")
-        elif event in {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo", "socket.sendto"}:
-            address = args[-1] if event == "socket.sendto" else args[0]
+        elif event in {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo", "socket.sendto", "socket.sendmsg"}:
+            address = args[-1] if event in {"socket.sendto", "socket.sendmsg"} else args[0]
             host = address[0] if isinstance(address, tuple) else address
             if host not in {None, "127.0.0.1", "::1"}:
                 raise OutsideSandbox("离线验证拒绝外部 DNS 或数据包")
@@ -73,6 +74,29 @@ def _guard(root):
         active = False
 
     return finish
+
+
+@contextmanager
+def _guard_proactor():
+    """Windows 默认事件循环直接调用重叠 I/O，不经过 socket 的审计事件。"""
+    if sys.platform != "win32":
+        yield
+        return
+
+    from asyncio.windows_events import IocpProactor
+
+    connect, sendto = IocpProactor.connect, IocpProactor.sendto
+
+    def guarded_connect(self, conn, address):
+        sys.audit("socket.connect", conn, address)
+        return connect(self, conn, address)
+
+    def guarded_sendto(self, conn, buf, flags=0, addr=None):
+        sys.audit("socket.sendto", conn, addr)
+        return sendto(self, conn, buf, flags, addr)
+
+    with patch.object(IocpProactor, "connect", guarded_connect), patch.object(IocpProactor, "sendto", guarded_sendto):
+        yield
 
 
 def _run(root, arguments):
@@ -94,10 +118,11 @@ def _run(root, arguments):
     }
     for name in tuple(os.environ):
         key = name.upper()
-        if key.startswith(("KMOE_", "KMDR_", "PYTEST_")) or key.endswith("_PROXY") or key in {"HOMEDRIVE", "HOMEPATH"}:
+        if key.startswith(("KMOE_", "KMDR_", "PYTEST_", "MCP_", "UVICORN_")) or key.endswith("_PROXY") or key in {"HOMEDRIVE", "HOMEPATH"}:
             del os.environ[name]
     for name, path in paths.items():
-        path.mkdir(parents=True, exist_ok=True)
+        # POSIX 上确保隔离用户目录满足私有配置要求，不依赖调用者 umask。
+        path.mkdir(mode=0o700 if os.name == "posix" else 0o777, parents=True, exist_ok=True)
         os.environ[name] = str(path)
 
     os.environ["KMDR_TEST_LOCK_ID"] = root.name
@@ -137,13 +162,15 @@ def _run(root, arguments):
         # 切换 CWD 后仍可从原仓库选择具体用例，产物和默认下载位置留在沙箱。
         arguments = [str(REPO / arg) if arg == "tests" or arg.startswith(("tests/", "tests\\")) else arg for arg in arguments]
         # 不读取系统证书库。TLS 验证仍开启，但离线解释器没有默认信任根；替身不握手。
-        with patch.object(ssl.SSLContext, "load_default_certs", lambda *_args, **_kwargs: None):
+        with _guard_proactor(), patch.object(ssl.SSLContext, "load_default_certs", lambda *_args, **_kwargs: None):
             return pytest.main(
                 [
                     "-c",
                     str(REPO / "pyproject.toml"),
                     "-p",
                     "no:cacheprovider",
+                    "-p",
+                    "tests.offline_mcp",
                     "--basetemp",
                     str(root / "pytest"),
                     "-o",
